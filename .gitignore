@@ -8,3 +8,4 @@ pamplay-frontend/supabase-config.js
 *.log
 .vercel
 dist/
+scripts/eval-gestures.last.json

@@ -51,12 +51,12 @@
                                 // shorter gaps (dropped detection frames, motion blur) keep all state
         // 👏 Clap (two hands). Distances are in "hand sizes" (wrist → middle knuckle),
         // so they don't depend on how far you sit from the camera.
-        clapApart: 2.2,         // hands must first be at least this far apart (seen in ≥2 frames)…
+        clapApart: 3.0,         // hands must first be at least this far apart (seen in ≥2 frames)…
         clapTouch: 1.35,        // …then come within this distance (palms meeting)…
-        clapVanish: 1.9,        // …or, if a hand vanishes on contact (overlap confuses the detector),
+        clapVanish: 3.0,        // …or, if a hand vanishes on contact (overlap confuses the detector),
                                 //    they must have been this close in the last frame they were both seen
         clapMaxApproachMs: 450, // from the last "apart" frame to contact
-        clapMinSpeed: 5,        // hand-sizes per second closing speed: a deliberate clap, not hands slowly meeting
+        clapMinSpeed: 6,        // hand-sizes per second closing speed: a deliberate clap, not hands slowly meeting
         clapMaxAsymmetry: 0.35, // in a clap BOTH hands move, so the midpoint between them barely shifts
                                 //    (0.5 = one hand stationary, e.g. a second hand sliding in beside a still one)
         clapWindowMs: 700,      // history kept for the check
@@ -70,6 +70,17 @@
         duplicateHandDist: 0.7, // …and isn't a duplicate detection of the first hand (palm centres closer than this, in hand sizes)
         swipeConfirmMs: 70,     // a swipe fires only if the hand is still in frame this long after the flick…
         swipeEdgeMargin: 0.13,  // …and isn't at the frame edge: pulling a hand out of view is not a swipe
+        swipeConcentration: 0.75, // …and a FLICK: this share of the travel must happen in the last swipeBurstMs. A hand
+        swipeBurstMs: 200,      //    drifting back to rest after a swipe covers the same distance, but slowly and evenly
+        swipeMaxStepFrac: 0.6,  // a swipe is a SMOOTH sweep: no single frame may account for more than this share of the travel
+                                //    (a tracker re-locking onto a different hand / a hand "teleporting" is not a flick)
+        noneOverride: true,     // let a decisive shape beat a confident "None" from the classifier (see frameLabel)
+        noneOverrideHoldMs: 700,// a decisive shape the classifier called "no gesture" must be held this long to fire anyway
+        twoHandsExtraHoldMs: 150, // poses need this much longer to fire while two hands are in view
+        twoHandsMergedMs: 5000, // …and this long if the second hand vanished while the two were nearly touching (palms pressed
+                                //    together: the detector merges them into one hand)
+        twoHandsStickyMs: 1200, // after two hands were seen, keep treating the scene as "two hands" for this long: when they
+                                //    overlap the detector drops one, and that must not look like a lone hand doing a palm / swipe
     };
 
     // ── Finger geometry (rule-based, from MediaPipe's 21 hand landmarks) ──────
@@ -95,7 +106,17 @@
     // required before geometry may OVERRIDE the classifier or stand in for it.
     const EXT_LENIENT = 0.10, EXT_STRICT = 0.18, CURL_STRICT = -0.10;          // 2D margin
     const S_EXT_LENIENT = 0.86, S_EXT_STRICT = 0.92, S_CURL_STRICT = 0.80;      // 3D straightness
-    const THUMB_LENIENT = 0.05, THUMB_STRICT = 0.10, THUMB_IN_STRICT = -0.03;
+    // Thumb: two readings again. tm = how much further the tip is from the pinky knuckle than the IP joint is
+    // (splayed out → positive, folded across the palm → clearly negative). te = tip → index knuckle distance in hand
+    // sizes (folded ≈ 0.3–0.5, splayed ≈ 0.6–0.8). Measured on rotated/noisy synthetic hands (see scripts/eval-gestures.js):
+    //   tm  splayed 0.04 / 0.13 / 0.24   folded −0.17 / −0.12 / −0.08   (p5 / median / p95)
+    // so the old "unsure" band (−0.03…0.10) swallowed a quarter of the splayed thumbs → 🤙 🤟 and 👍 were missed.
+    // "Deep" = decisively extended / curled, well past the strict cut-offs. A relaxed hand drifts through the strict
+    // shapes constantly but almost never through the deep ones, so poses with no classifier backing (🤙 3️⃣) and poses
+    // the classifier called "no gesture" must clear this bar.
+    const EXT_DEEP = 0.22, CURL_DEEP = -0.20, S_EXT_DEEP = 0.94, S_CURL_DEEP = 0.72;
+    const THUMB_LENIENT = 0.02, THUMB_STRICT = 0.03, THUMB_IN_STRICT = -0.03;
+    const THUMB_TE_LENIENT = 0.58, THUMB_TE_STRICT = 0.42, THUMB_TE_IN = 0.36;
 
     const dist3d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, (a.z || 0) - (b.z || 0));
     /** 3D straightness of finger k (0=index … 3=pinky), or null when depth isn't available. */
@@ -119,6 +140,11 @@
         const st = [0, 1, 2, 3].map((k) => straightness(lm, k));
         // Either clear signal counts; if the two clearly disagree the finger is "unsure".
         const lenientExt = (i) => m[i] > EXT_LENIENT || (st[i] !== null && st[i] > S_EXT_LENIENT);
+        const deepState = (i) => {
+            const ext = m[i] > EXT_DEEP || (st[i] !== null && st[i] > S_EXT_DEEP);
+            const curl = m[i] < CURL_DEEP || (st[i] !== null && st[i] < S_CURL_DEEP);
+            return ext && curl ? null : ext ? true : curl ? false : null;
+        };
         const strictState = (i) => {
             const ext = m[i] > EXT_STRICT || (st[i] !== null && st[i] > S_EXT_STRICT);
             const curl = m[i] < CURL_STRICT || (st[i] !== null && st[i] < S_CURL_STRICT);
@@ -126,18 +152,25 @@
         };
         // Thumb: extended if its tip is clearly further from the pinky knuckle than its IP joint (splayed out).
         const tm = (dist2d(lm[LM.THUMB_TIP], lm[LM.PINKY_MCP]) - dist2d(lm[LM.THUMB_IP], lm[LM.PINKY_MCP])) / scale;
+        const te = dist2d(lm[LM.THUMB_TIP], lm[LM.INDEX_MCP]) / scale;
+        // strict "out" needs BOTH readings to lean out (a relaxed thumb resting beside the index fails te); strict "in"
+        // needs either to say folded; anything else is unsure.
+        const thumbOut = tm > THUMB_STRICT && te > THUMB_TE_STRICT || tm > 0.10 && te > 0.38;
+        const thumbIn = tm < THUMB_IN_STRICT || te < THUMB_TE_IN;
 
-        // Thumb direction from the thumb's own angle (scale-free): within ~57° of
+        // Thumb direction from the thumb's own angle (scale-free): within ~50° of
         // vertical counts as up/down. Image y grows downward.
         const vx = lm[LM.THUMB_TIP].x - lm[LM.THUMB_MCP].x, vy = lm[LM.THUMB_TIP].y - lm[LM.THUMB_MCP].y;
         const vlen = Math.hypot(vx, vy) || 1e-6;
         const up = -vy / vlen;
-        const thumbDir = up > 0.55 ? 'up' : up < -0.55 ? 'down' : 'side';
+        const thumbDir = up > 0.65 ? 'up' : up < -0.65 ? 'down' : 'side';
 
         return {
-            fingers: [tm > THUMB_LENIENT, ...[0, 1, 2, 3].map(lenientExt)],
-            strict: [tm > THUMB_STRICT ? true : tm < THUMB_IN_STRICT ? false : null,
+            fingers: [tm > THUMB_LENIENT && te > 0.4 || te > THUMB_TE_LENIENT, ...[0, 1, 2, 3].map(lenientExt)],
+            strict: [thumbOut && !thumbIn ? true : thumbIn && !thumbOut ? false : null,
                 ...[0, 1, 2, 3].map(strictState)],
+            deep: [thumbOut && !thumbIn ? true : thumbIn && !thumbOut ? false : null,   // the thumb has no separate "deep" level
+                ...[0, 1, 2, 3].map(deepState)],
             thumbDir,
             margins: { thumb: tm, fingers: m, straight: st },
         };
@@ -162,7 +195,7 @@
     function poseFits(label, g, strict = false) {
         const r = POSE_RULES[label];
         if (!r) return false;
-        const f = strict ? g.strict : g.fingers;
+        const f = strict === 'deep' ? g.deep : strict ? g.strict : g.fingers;
         for (let i = 0; i < 5; i++) if (r.p[i] !== null && r.p[i] !== f[i]) return false;
         if (r.thumb && g.thumbDir !== r.thumb) return false;
         return true;
@@ -237,16 +270,18 @@
         }
         const primary = hands[pi];
         const mainSize = Math.max(1e-6, handSize(primary.lm, aspect));
-        const others = [];
+        const others = [], close = [];
         hands.forEach((h, i) => {
             if (i === pi) return;
             if (h.hscore < cfg.secondHandMinScore) return;                               // not sure it's a hand
             const ratio = handSize(h.lm, aspect) / mainSize;
             if (ratio < 0.4 || ratio > 2.5) return;                                      // implausible size
-            if (handPair(primary.lm, h.lm, aspect).d < cfg.duplicateHandDist) return;   // same hand twice
+            if (handPair(primary.lm, h.lm, aspect).d < cfg.duplicateHandDist) { close.push(h.lm); return; }   // same hand twice…
             others.push(h.lm);
         });
-        return { pi, primary, others };
+        // …or two real hands in the instant their palms touch. Not counted as a 2nd hand (that would let phantom duplicates
+        // switch single-hand gestures off) but handed to the clap detector, which needs exactly that contact frame.
+        return { pi, primary, others, close };
     }
 
     // ── Pure state machine: frames in, actions out. No DOM, easy to test. ──────
@@ -264,6 +299,7 @@
             this.candidate = null;      // label currently being "held"
             this.since = 0;             // when the current hold started
             this.votes = [];            // last N per-frame labels (null = no pose) for majority vote
+            this.slows = [];            // parallel to votes: was that frame's label only a decisive shape over a "None"?
             this.firedFor = null;       // discrete label already fired for this hold
             this.lastRepeat = -Infinity;
             this.track = [];            // recent wrist positions [{x,y,t}]
@@ -274,6 +310,8 @@
             this.twoHist = [];          // recent two-hand distances [{t, d}] for clap detection
             this.secondHist = [];       // was a (filtered) second hand present? last 5 frames — phantom detections flicker
             this.pendingSwipe = null;   // a flick waiting to confirm the hand stayed in frame
+            this.lastTwoAt = -Infinity; // last time a stable second hand was present
+            this.twoClose = false;      // …and whether the two hands were nearly touching then
             this.lastInfo = null;       // what the engine saw on the last frame (HUD / debug log)
         }
 
@@ -310,6 +348,17 @@
                 return { label: null, score: 0, geometry: g, why: `${cls} ignored: fingers don't match it` };
             }
             if (geo && this.map[geo]) {
+                const go = !!this.map[geo].geometryOnly;
+                const deep = poseFits(geo, g, 'deep');
+                // 🤙 / 3️⃣ have no classifier label to back them, so the fingers must be DECISIVELY in place (a relaxed hand
+                // wanders through the merely-clear version of those shapes).
+                if (go && !deep) return { label: null, score: 0, geometry: g, why: 'shape not decisive enough' };
+                // The classifier explicitly says "no gesture" more firmly than the fingers can argue: still let a DECISIVE
+                // shape through (a classifier that goes quiet in poor light would otherwise disable every gesture), but make
+                // it hold longer (fl.slow).
+                if (f.gesture === 'None' && (f.score ?? 0) >= c.noneScore && !go && deep && c.noneOverride) {
+                    return { label: geo, score: c.geometryScore, geometry: g, viaGeometry: true, slow: true, why: 'decisive shape overrides "no gesture"' };
+                }
                 // The classifier explicitly says "no gesture" (not just "unsure"): respect that for the poses it
                 // knows. Without this, a relaxed hand drifting through a fist/point shape fired actions.
                 // (🤙 and 3️⃣ have no classifier label, so geometry alone must be allowed to decide those.)
@@ -359,6 +408,34 @@
             return true;
         }
 
+        /** The label that currently wins the vote window (strict majority), or null. */
+        majorityLabel() {
+            const counts = new Map();
+            for (const v of this.votes) counts.set(v, (counts.get(v) || 0) + 1);
+            for (const [v, n] of counts) if (v && n * 2 > this.votes.length) return v;
+            return null;
+        }
+
+        /** Is the travel since the hand last rested a smooth sweep (several frames), not one big jump? */
+        smoothSweep(now, t) {
+            const a = this.anchor;
+            if (!a) return false;
+            const pts = this.track.filter((p) => p.t >= a.t);
+            if (pts.length < 3) return false;
+            const total = Math.hypot(now.x - a.x, now.y - a.y);
+            if (total < 1e-6) return false;
+            let biggest = 0;
+            for (let i = 1; i < pts.length; i++) biggest = Math.max(biggest, Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y));
+            // A flick is a BURST: most of the travel happens right now, not spread over the whole window.
+            let ref = a;
+            for (const q of pts) if (q.t <= t - this.cfg.swipeBurstMs) ref = q;
+            const burst = Math.hypot(now.x - ref.x, now.y - ref.y);
+            if (burst < this.cfg.swipeConcentration * total) return false;
+            // At low frame rates a genuine flick is only 2 steps long, so each step is naturally a bigger share of it.
+            const limit = pts.length - 1 <= 2 ? Math.max(this.cfg.swipeMaxStepFrac, 0.85) : this.cfg.swipeMaxStepFrac;
+            return biggest <= limit * total;
+        }
+
         /**
          * @param {{t:number, gesture?:string|null, score?:number, wrist?:{x:number,y:number}|null,
          *          landmarks?:{x:number,y:number}[], others?:{x:number,y:number}[][], aspect?:number}} f
@@ -372,17 +449,21 @@
 
             // 👏 Two hands (or one just vanished on contact): is this a clap?
             const rawTwo = !!(f.landmarks && f.others && f.others.length);
-            const pair = rawTwo ? handPair(f.landmarks, f.others[0], f.aspect || 4 / 3) : null;
+            const touching = !rawTwo && f.landmarks && f.close && f.close.length;
+            const pair = rawTwo ? handPair(f.landmarks, f.others[0], f.aspect || 4 / 3)
+                : touching ? handPair(f.landmarks, f.close[0], f.aspect || 4 / 3) : null;
             // "Two-hand mode" needs a STABLE second hand: a phantom detection flickers in and out,
             // and used to switch every single-hand gesture off whenever it appeared.
             this.secondHist.push(rawTwo);
             if (this.secondHist.length > 5) this.secondHist.shift();
-            const twoHands = this.secondHist.filter(Boolean).length >= c.secondHandFrames;
+            const twoNow = this.secondHist.filter(Boolean).length >= c.secondHandFrames;
+        if (twoNow) { this.lastTwoAt = t; this.twoClose = !!pair && pair.d < 2.5; }
+        const twoHands = twoNow || t - this.lastTwoAt < (this.twoClose ? c.twoHandsMergedMs : c.twoHandsStickyMs);
             if (this.clapCheck(t, pair)) {
                 this.lastFire = t;           // swallow any pose/swipe that would fire right after
                 this.lastSwipe = t;
                 this.track = []; this.anchor = null; this.stillSince = null;
-                this.candidate = null; this.firedFor = null; this.votes = [];
+                this.candidate = null; this.firedFor = null; this.votes = []; this.slows = [];
                 return { action: 'playLast', via: 'clap', candidate: null, progress: 0, moving: true, twoHands };
             }
 
@@ -435,6 +516,10 @@
                 } else if (Math.abs(dy) >= c.swipeMinDy && Math.abs(dx) <= c.swipeMaxDx && openHand(f.landmarks)) {
                     swipeAction = dy < 0 ? 'openPlayer' : 'closePlayer';   // image y grows downward
                 }
+                if (swipeAction && !this.smoothSweep(f.wrist, t)) {   // a jump / tracker re-lock, not a flick
+                    swipeAction = null;
+                    this.anchor = null;
+                }
                 if (swipeAction && atEdge) {            // already leaving the frame → not a swipe
                     this.pendingSwipe = null;
                     this.anchor = null;
@@ -454,14 +539,22 @@
                     this.track = [];
                     this.anchor = null;
                     this.stillSince = null;
+                    // The pose the hand is holding was part of the swipe (✌️-swiping must not ALSO fire ✌️ when the hand
+                    // lands): mark it as already used until the hand changes shape or leaves.
+                    this.firedFor = this.majorityLabel();
                     this.candidate = null;
-                    this.firedFor = null;
                     return { action: ps.action, via: 'swipe', candidate: null, progress: 0, moving: true };
                 }
             }
 
             // --- pose: per-frame label → majority vote → hold ----------------
             const fl = this.frameLabel(f);
+            // Two hands rubbing / wringing / interlacing pass through 🤙 and 3️⃣ shapes constantly; those two poses come
+            // from geometry alone (no classifier backing), so they are off while two hands are in view.
+            if (twoHands && fl.label && this.map[fl.label].geometryOnly) { fl.label = null; fl.score = 0; fl.why = 'two hands in view'; }
+            // A fist whose thumb is NOT clearly tucked is suspect: a 👍/👎 seen from the side looks exactly like that (the thumb
+            // points at the camera). Hold longer so the real thumb pose has time to show itself before ⏸ fires.
+            if (fl.label === 'Closed_Fist' && fl.geometry && fl.geometry.strict[0] !== false) fl.slow = true;
             const label = fl.label;
             this.lastInfo = {
                 model: f.gesture || 'None', modelScore: f.score ?? 0, pose: label, why: fl.why,
@@ -470,7 +563,8 @@
                 moving, twoHands,
             };
             this.votes.push(label);
-            if (this.votes.length > c.voteWindow) this.votes.shift();
+            this.slows.push(!!fl.slow);
+            if (this.votes.length > c.voteWindow) { this.votes.shift(); this.slows.shift(); }
 
             // Strict majority of the recent frames wins; no majority → no pose.
             const counts = new Map();
@@ -497,7 +591,11 @@
             this.conf = this.conf == null ? s : this.conf * 0.6 + s * 0.4;
             const def = this.map[this.candidate];
             let need = this.conf >= c.fastScore ? c.fastHoldMs : c.holdMs;
+            if (twoHands) need += c.twoHandsExtraHoldMs;       // a 2nd hand in view: be pickier (hands rubbing, a 2nd person…)
             if (def.geometryOnly) need = Math.max(need, c.geometryOnlyHoldMs);
+            let slowN = 0, candN = 0;
+            this.votes.forEach((v, i) => { if (v === this.candidate) { candN++; if (this.slows[i]) slowN++; } });
+            if (slowN > 0 && slowN * 2 >= candN) need = Math.max(need, c.noneOverrideHoldMs);   // mostly "overrode a None" → hold longer
 
             const held = t - this.since;
             const progress = Math.min(1, held / need);
@@ -970,6 +1068,7 @@
             wrist: landmarks ? { x: landmarks[0].x, y: landmarks[0].y } : null,
             landmarks: landmarks || null,
             others,
+            close: sel.close,
             aspect,
         });
 
