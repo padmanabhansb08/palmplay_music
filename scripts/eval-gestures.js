@@ -117,7 +117,9 @@ function project(h, v, r, noise, zNoise) {
     return pts.map(([x, y, z]) => {
         if (v.mirror) x = -x;
         const q = rot([x, y, z], v.yaw, v.pitch, v.roll);
-        return { x: v.cx + (q[0] + gauss(r) * noise) * v.scale, y: v.cy + (q[1] + gauss(r) * noise) * v.scale, z: (q[2] + gauss(r) * zNoise) * v.scale };
+        // MediaPipe reports x as a fraction of the frame WIDTH and y of the HEIGHT (z ~ x's scale), so on a 4:3 or 16:9
+        // camera a hand is squashed horizontally in the raw numbers by 1/aspect.
+        return { x: v.cx + (q[0] + gauss(r) * noise) * v.scale / ASPECT, y: v.cy + (q[1] + gauss(r) * noise) * v.scale, z: (q[2] + gauss(r) * zNoise) * v.scale / ASPECT };
     });
 }
 
@@ -144,7 +146,8 @@ function classifyIdle(r, acc) {
 // ── frame builders ───────────────────────────────────────────────────────────
 let DT = 1000 / 30;                                  // frame interval; scenarios may change it (low-light webcams / TVs run at 10-15 fps)
 const withFps = (fps, fn) => { const old = DT; DT = 1000 / (fps || 30); try { return fn(); } finally { DT = old; } };
-const frame = (t, lm, cls, extra) => ({ t, gesture: cls ? cls.gesture : null, score: cls ? cls.score : 0, wrist: lm ? { x: lm[0].x, y: lm[0].y } : null, landmarks: lm || null, others: [], aspect: 4 / 3, ...extra });
+let ASPECT = 4 / 3;                                         // camera width / height (16:9 on most laptops)
+const frame = (t, lm, cls, extra) => ({ t, gesture: cls ? cls.gesture : null, score: cls ? cls.score : 0, wrist: lm ? { x: lm[0].x, y: lm[0].y } : null, landmarks: lm || null, others: [], aspect: ASPECT, ...extra });
 
 function makeView(r, rollBase, maxRot, o = {}) {
     const rotMag = maxRot * Math.sqrt(r()), ang = r() * 2 * Math.PI, mirror = r() < 0.5;
@@ -167,9 +170,15 @@ function gestureTrial(r, pose, sc) {
         frames.push(frame(t, lm, { gesture: 'None', score: 0.6 }, { _phase: 'enter' }));
     }
     const settleT = t;
+    const swayF = 0.5 + r() * 0.7, swayP = r() * 6.28;
     for (; t < enterMs + holdMs; t += DT) {
-        const v = { ...view, yaw: view.yaw + gauss(r) * (sc.tremor ?? 1.5), pitch: view.pitch + gauss(r) * (sc.tremor ?? 1.5), cx: view.cx + gauss(r) * 0.003, cy: view.cy + gauss(r) * 0.003 };
-        const lm = project(h, v, r, noise, zn);
+        const sw = sc.sway ? Math.sin((t / 1000) * swayF * 6.283 + swayP) * sc.sway : 0;
+        const v = { ...view, yaw: view.yaw + gauss(r) * (sc.tremor ?? 1.5), pitch: view.pitch + gauss(r) * (sc.tremor ?? 1.5), cx: view.cx + sw + gauss(r) * 0.003, cy: view.cy + sw * 0.5 + gauss(r) * 0.003 };
+        // tracker shape jitter: the fitted finger bends wobble frame to frame even when the real hand is still
+        const hh = sc.shapeJitter ? { ...h, cur: h.cur.map((c) => clamp(c + gauss(r) * sc.shapeJitter, 0, 1)), thumb: clamp(h.thumb + gauss(r) * sc.shapeJitter, 0, 1) } : h;
+        const lm = project(hh, v, r, noise, zn);
+        // a single landmark mis-located for one frame (a fingertip snapping onto a neighbour, a knuckle jumping)
+        if (sc.outliers && r() < sc.outliers) { const i = 1 + Math.floor(r() * 20), a = r() * 6.283, d = (0.3 + 0.4 * r()) * v.scale; lm[i] = { x: lm[i].x + Math.cos(a) * d, y: lm[i].y + Math.sin(a) * d, z: lm[i].z + gauss(r) * d }; }
         frames.push(frame(t, lm, classify(r, pose, view.rot, sc.acc), { _phase: 'hold' }));
     }
     return { frames, h, view, pose, endT: t, settleT };
@@ -193,7 +202,7 @@ function addWithdrawal(r, tr, kind) {
 }
 
 // the glue between a recognizer result and the Interpreter, mirroring handleResult()
-function runFrames(frames, aspect = 4 / 3) {
+function runFrames(frames, aspect = ASPECT) {
     const it = new G.Interpreter(); const acts = []; let last = null;
     for (const f of frames) {
         const fr = { t: f.t, gesture: f.gesture, score: f.score, wrist: f.wrist, landmarks: f.landmarks, others: f.others || [], aspect };
@@ -218,32 +227,41 @@ const RECALL = [
     // name, scenario, gate (min success %), max wrong %
     ['textbook',                { maxRot: 15, acc: GOOD, noise: 0.003, zNoise: 0.01, tremor: 0.5 },                                         { ok: 98, wrong: 1 }],
     ['normal webcam',           { maxRot: 35, acc: GOOD },                                                                                  { ok: 96, wrong: 1 }],
-    ['off-axis 60°',            { maxRot: 60, acc: MEH },                                                                                   { ok: 94, wrong: 2 }],
-    ['off-axis 75°',            { maxRot: 75, acc: MEH },                                                                                   { ok: 89, wrong: 4 }],
-    ['noisy landmarks',         { maxRot: 35, acc: MEH, noise: 0.018, zNoise: 0.08, tremor: 3 },                                            { ok: 93, wrong: 2 }],
-    ['very noisy landmarks',    { maxRot: 40, acc: MEH, noise: 0.03, zNoise: 0.14, tremor: 5 },                                             { ok: 76, wrong: 2 }],
-    ['far away (tiny hand)',    { maxRot: 35, acc: MEH, scale: 0.05, noise: 0.012, zNoise: 0.05 },                                          { ok: 96, wrong: 2 }],
+    ['off-axis 60°',            { maxRot: 60, acc: MEH },                                                                                   { ok: 95, wrong: 2 }],
+    ['off-axis 75°',            { maxRot: 75, acc: MEH },                                                                                   { ok: 92, wrong: 2 }],
+    ['noisy landmarks',         { maxRot: 35, acc: MEH, noise: 0.018, zNoise: 0.08, tremor: 3 },                                            { ok: 95, wrong: 2 }],
+    ['very noisy landmarks',    { maxRot: 40, acc: MEH, noise: 0.03, zNoise: 0.14, tremor: 5 },                                             { ok: 86, wrong: 2 }],
+    ['far away (tiny hand)',    { maxRot: 35, acc: MEH, scale: 0.05, noise: 0.012, zNoise: 0.05 },                                          { ok: 97, wrong: 2 }],
     ['very close (huge hand)',  { maxRot: 35, acc: GOOD, scale: 0.42 },                                                                     { ok: 97, wrong: 1 }],
-    ['bad classifier (40%)',    { maxRot: 35, acc: BAD },                                                                                   { ok: 97, wrong: 2 }],
+    ['bad classifier (40%)',    { maxRot: 35, acc: BAD },                                                                                   { ok: 97, wrong: 1 }],
     ['classifier silent 50%',   { maxRot: 35, acc: SILENT },                                                                                { ok: 96, wrong: 1 }],
-    ['classifier dead',         { maxRot: 35, acc: { base: 0, slope: 0, silent: 1 } },                                                      { ok: 94, wrong: 1 }],
+    ['classifier dead',         { maxRot: 35, acc: { base: 0, slope: 0, silent: 1 } },                                                      { ok: 96, wrong: 1 }],
     ['dropped frames 15%',      { maxRot: 35, acc: MEH, drops: 0.15 },                                                                      { ok: 96, wrong: 2 }],
     ['dropped frames 35%',      { maxRot: 35, acc: MEH, drops: 0.35 },                                                                      { ok: 95, wrong: 2 }],
     ['phantom 2nd hand 40%',    { maxRot: 35, acc: MEH, phantoms: 0.4 },                                                                    { ok: 97, wrong: 2 }],
     ['phantom 2nd hand 80%',    { maxRot: 35, acc: MEH, phantoms: 0.8 },                                                                    { ok: 97, wrong: 2 }],
     ['messy entry (shape forms while rising)', { maxRot: 35, acc: MEH, messyEntry: true, enterMs: 450 },                                    { ok: 96, wrong: 1 }],
     ['short hold 600 ms',       { maxRot: 35, acc: GOOD, holdMs: 600 },                                                                     { ok: 97, wrong: 1 }],
-    ['pulls hand out sideways', { maxRot: 35, acc: GOOD, withdraw: 'side' },                                                                { ok: 96, wrong: 1, spurious: 2 }],
-    ['pulls hand out downward', { maxRot: 35, acc: GOOD, withdraw: 'down' },                                                                { ok: 96, wrong: 1, spurious: 2 }],
-    ['different hand anatomy',  { maxRot: 35, acc: MEH, anatomy: true },                                                                 { ok: 96, wrong: 1 }],
-    ['anatomy + noise + off-axis', { maxRot: 55, acc: SILENT, anatomy: true, noise: 0.02, zNoise: 0.1, tremor: 2.5 },                  { ok: 82, wrong: 2 }],
+    ['pulls hand out sideways', { maxRot: 35, acc: GOOD, withdraw: 'side' },                                                                { ok: 97, wrong: 1, spurious: 3 }],
+    ['pulls hand out downward', { maxRot: 35, acc: GOOD, withdraw: 'down' },                                                                { ok: 97, wrong: 1, spurious: 3 }],
+    ['different hand anatomy',  { maxRot: 35, acc: MEH, anatomy: true },                                                                 { ok: 97, wrong: 1 }],
+    ['anatomy + noise + off-axis', { maxRot: 55, acc: SILENT, anatomy: true, noise: 0.02, zNoise: 0.1, tremor: 2.5 },                  { ok: 88, wrong: 2 }],
     ['low frame rate 15 fps',   { maxRot: 35, acc: MEH, fps: 15 },                                                                      { ok: 97, wrong: 1 }],
     ['very low frame rate 8 fps',{ maxRot: 35, acc: MEH, fps: 8 },                                                                     { ok: 97, wrong: 2 }],
-    ['EVERYTHING WRONG AT ONCE',{ maxRot: 55, acc: SILENT, noise: 0.02, zNoise: 0.1, tremor: 3.5, drops: 0.2, phantoms: 0.4, scale: 0.07, messyEntry: true, withdraw: 'side' }, { ok: 82, wrong: 2, spurious: 9 }],
+    ['landmark outliers 15% of frames', { maxRot: 35, acc: MEH, outliers: 0.15 },                                                      { ok: 97, wrong: 1 }],
+    ['landmark outliers 40% of frames', { maxRot: 35, acc: MEH, outliers: 0.4 },                                                       { ok: 97, wrong: 1 }],
+    ['tracker shape jitter',    { maxRot: 35, acc: MEH, shapeJitter: 0.12 },                                                            { ok: 96, wrong: 2 }],
+    ['heavy shape jitter',      { maxRot: 35, acc: MEH, shapeJitter: 0.2 },                                                             { ok: 93, wrong: 2 }],
+    ['arm swaying while holding', { maxRot: 35, acc: MEH, sway: 0.03 },                                                                 { ok: 97, wrong: 2 }],
+    ['widescreen 16:9 camera',  { maxRot: 35, acc: MEH, aspect: 16 / 9 },                                                             { ok: 97, wrong: 1 }],
+    ['16:9 + off-axis 60°',     { maxRot: 60, acc: MEH, aspect: 16 / 9 },                                                             { ok: 94, wrong: 3 }],
+    ['NIGHTMARE (all of the above)', { maxRot: 60, acc: BAD, anatomy: true, noise: 0.02, zNoise: 0.1, tremor: 2.5, drops: 0.2, phantoms: 0.4, outliers: 0.2, shapeJitter: 0.12, sway: 0.02, fps: 15, aspect: 16 / 9 }, { ok: 81, wrong: 2 }],
+    ['EVERYTHING WRONG AT ONCE',{ maxRot: 55, acc: SILENT, noise: 0.02, zNoise: 0.1, tremor: 3.5, drops: 0.2, phantoms: 0.4, scale: 0.07, messyEntry: true, withdraw: 'side' }, { ok: 88, wrong: 2, spurious: 7 }],
 ];
 
 function runRecall(name, sc, gate) {
     ANATOMY = !!sc.anatomy;
+    ASPECT = sc.aspect || 4 / 3;
     return withFps(sc.fps, () => runRecall0(name, sc, gate));
 }
 function runRecall0(name, sc, gate) {

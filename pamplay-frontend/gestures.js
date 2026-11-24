@@ -63,6 +63,7 @@
         clapCooldownMs: 1500,   // one clap = one action
         // ── Robustness against real-world messiness ──
         noneScore: 0.6,         // classifier says "None" at ≥ this confidence → geometry may not invent a classifier-known pose
+        fingerBridgeFrames: 2,  // a held pose survives this many noisy frames in a row where the fingers only loosely fit (see frameLabel)
         geometryOnlyHoldMs: 450,// 🤙 / 3️⃣ come from finger geometry alone (no classifier label to back them), so they need a
                                 //    longer, deliberate hold — a relaxed hand can drift through those shapes for an instant
         secondHandMinScore: 0.8,// a 2nd detected hand only counts if MediaPipe is this sure it's a hand…
@@ -76,6 +77,8 @@
                                 //    (a tracker re-locking onto a different hand / a hand "teleporting" is not a flick)
         noneOverride: true,     // let a decisive shape beat a confident "None" from the classifier (see frameLabel)
         noneOverrideHoldMs: 700,// a decisive shape the classifier called "no gesture" must be held this long to fire anyway
+        featureFrames: 5,       // finger shape = median of this many recent frames…
+        featureWindowMs: 220,   // …no older than this (at low frame rates fewer frames are used)
         twoHandsExtraHoldMs: 150, // poses need this much longer to fire while two hands are in view
         twoHandsMergedMs: 5000, // …and this long if the second hand vanished while the two were nearly touching (palms pressed
                                 //    together: the detector merges them into one hand)
@@ -131,13 +134,34 @@
      * @returns {{fingers:boolean[], strict:(boolean|null)[], thumbDir:'up'|'down'|'side'}}
      *   fingers/strict = [thumb, index, middle, ring, pinky]; strict uses null for "unsure".
      */
-    function analyzeHand(lm) {
+    function analyzeHand(lm, aspect = 4 / 3) {
+        return classifyFeatures(handFeatures(lm, aspect));
+    }
+
+    /** The raw numbers the finger rules are decided from (smoothed over time by the Interpreter). */
+    function handFeatures(raw, aspect = 4 / 3) {
+        // MediaPipe gives x as a fraction of the frame WIDTH, y of the HEIGHT and z on x's scale. Put all three in the same
+        // units first: otherwise a hand is squashed sideways by the aspect ratio (×0.56 on a 16:9 webcam) and every
+        // finger/thumb ratio below is skewed — a tilted finger looked shorter than it is.
+        const lm = raw.map((p) => ({ x: p.x * aspect, y: p.y, z: typeof p.z === 'number' ? p.z * aspect : p.z }));
         const scale = Math.max(1e-6, dist2d(lm[LM.WRIST], lm[LM.MIDDLE_MCP]));
         const w = lm[LM.WRIST];
         const margin = (tip, pip) => (dist2d(lm[tip], w) - dist2d(lm[pip], w)) / scale;
         const m = [margin(LM.INDEX_TIP, LM.INDEX_PIP), margin(LM.MIDDLE_TIP, LM.MIDDLE_PIP),
             margin(LM.RING_TIP, LM.RING_PIP), margin(LM.PINKY_TIP, LM.PINKY_PIP)];
         const st = [0, 1, 2, 3].map((k) => straightness(lm, k));
+        const tm = (dist2d(lm[LM.THUMB_TIP], lm[LM.PINKY_MCP]) - dist2d(lm[LM.THUMB_IP], lm[LM.PINKY_MCP])) / scale;
+        const te = dist2d(lm[LM.THUMB_TIP], lm[LM.INDEX_MCP]) / scale;
+        const vx = lm[LM.THUMB_TIP].x - lm[LM.THUMB_MCP].x, vy = lm[LM.THUMB_TIP].y - lm[LM.THUMB_MCP].y;
+        const up = -vy / (Math.hypot(vx, vy) || 1e-6);
+        // 3D version of te (uses depth): unlike the 2D readings it does not shrink when the thumb points at the camera,
+        // which is exactly when a 👍/👎 seen side-on looked like a tucked thumb (→ ✊ pause).
+        const s3 = dist3d(lm[LM.WRIST], lm[LM.MIDDLE_MCP]);
+        const te3 = typeof lm[LM.THUMB_TIP].z === 'number' && s3 > 1e-6 ? dist3d(lm[LM.THUMB_TIP], lm[LM.INDEX_MCP]) / s3 : null;
+        return { m, st, tm, te, up, te3 };
+    }
+
+    function classifyFeatures({ m, st, tm, te, up, te3 = null }) {
         // Either clear signal counts; if the two clearly disagree the finger is "unsure".
         const lenientExt = (i) => m[i] > EXT_LENIENT || (st[i] !== null && st[i] > S_EXT_LENIENT);
         const deepState = (i) => {
@@ -150,23 +174,18 @@
             const curl = m[i] < CURL_STRICT || (st[i] !== null && st[i] < S_CURL_STRICT);
             return ext && curl ? null : ext ? true : curl ? false : null;
         };
-        // Thumb: extended if its tip is clearly further from the pinky knuckle than its IP joint (splayed out).
-        const tm = (dist2d(lm[LM.THUMB_TIP], lm[LM.PINKY_MCP]) - dist2d(lm[LM.THUMB_IP], lm[LM.PINKY_MCP])) / scale;
-        const te = dist2d(lm[LM.THUMB_TIP], lm[LM.INDEX_MCP]) / scale;
         // strict "out" needs BOTH readings to lean out (a relaxed thumb resting beside the index fails te); strict "in"
         // needs either to say folded; anything else is unsure.
-        const thumbOut = tm > THUMB_STRICT && te > THUMB_TE_STRICT || tm > 0.10 && te > 0.38;
-        const thumbIn = tm < THUMB_IN_STRICT || te < THUMB_TE_IN;
+        const out3 = te3 !== null && te3 > 0.6;      // tucked thumbs measure ≤ ~0.46 in 3D from any angle, splayed ≥ ~0.5
+        const thumbOut = tm > THUMB_STRICT && te > THUMB_TE_STRICT || tm > 0.10 && te > 0.38 || out3 && tm > -0.02;
+        const thumbIn = (tm < THUMB_IN_STRICT || te < THUMB_TE_IN) && !(te3 !== null && te3 > 0.55);
 
         // Thumb direction from the thumb's own angle (scale-free): within ~50° of
         // vertical counts as up/down. Image y grows downward.
-        const vx = lm[LM.THUMB_TIP].x - lm[LM.THUMB_MCP].x, vy = lm[LM.THUMB_TIP].y - lm[LM.THUMB_MCP].y;
-        const vlen = Math.hypot(vx, vy) || 1e-6;
-        const up = -vy / vlen;
         const thumbDir = up > 0.65 ? 'up' : up < -0.65 ? 'down' : 'side';
 
         return {
-            fingers: [tm > THUMB_LENIENT && te > 0.4 || te > THUMB_TE_LENIENT, ...[0, 1, 2, 3].map(lenientExt)],
+            fingers: [tm > THUMB_LENIENT && te > 0.4 || te > THUMB_TE_LENIENT || te3 !== null && te3 > 0.58, ...[0, 1, 2, 3].map(lenientExt)],
             strict: [thumbOut && !thumbIn ? true : thumbIn && !thumbOut ? false : null,
                 ...[0, 1, 2, 3].map(strictState)],
             deep: [thumbOut && !thumbIn ? true : thumbIn && !thumbOut ? false : null,   // the thumb has no separate "deep" level
@@ -202,9 +221,9 @@
     }
 
     /** Flat/open hand: at least 3 of the 4 fingers extended (thumb ignored). True if landmarks are unavailable. */
-    function openHand(lm) {
+    function openHand(lm, aspect = 4 / 3) {
         if (!lm || lm.length < 21) return true;
-        return analyzeHand(lm).fingers.slice(1).filter(Boolean).length >= 3;
+        return analyzeHand(lm, aspect).fingers.slice(1).filter(Boolean).length >= 3;
     }
 
     /** First pose whose finger pattern CLEARLY fits (strict), or null. */
@@ -212,6 +231,9 @@
         for (const label of Object.keys(POSE_RULES)) if (poseFits(label, g, true)) return label;
         return null;
     }
+
+    /** What MediaPipe's classifier tends to call the poses it has no label for. */
+    const LOOK_ALIKES = { Shaka: ['Thumb_Up', 'ILoveYou'], Three_Fingers: ['Victory', 'Open_Palm'] };
 
     const GESTURE_MAP = {
         Open_Palm:   { action: 'play',    label: 'Play',        icon: 'fa-play',          emoji: '✋' },
@@ -310,6 +332,9 @@
             this.twoHist = [];          // recent two-hand distances [{t, d}] for clap detection
             this.secondHist = [];       // was a (filtered) second hand present? last 5 frames — phantom detections flicker
             this.pendingSwipe = null;   // a flick waiting to confirm the hand stayed in frame
+            this.realFrames = 0;        // frames that genuinely showed the current candidate
+            this.bridged = 0;           // consecutive frames the current hold was kept alive by finger hysteresis
+            this.featHist = [];         // recent finger features [{t, ft}] for median smoothing
             this.lastTwoAt = -Infinity; // last time a stable second hand was present
             this.twoClose = false;      // …and whether the two hands were nearly touching then
             this.lastInfo = null;       // what the engine saw on the last frame (HUD / debug log)
@@ -327,6 +352,30 @@
          * (3D straightness + calibrated thresholds, see analyzeHand), not how much the classifier is trusted.
          */
         frameLabel(f) {
+            const r = this.frameLabelRaw(f);
+            const c = this.cfg, cand = this.candidate;
+            // Hysteresis for the FINGERS (the classifier already has exitScore): once a pose is being held, a frame where the
+            // fingers still loosely fit it — and no other pose is clearly showing, and the classifier isn't confidently naming
+            // a different one — keeps the hold alive instead of breaking it. Noisy tracking used to break long holds into
+            // pieces that never reached the hold time (🤙 and 3️⃣, which need the longest hold, suffered most).
+            // Only BRIDGES short gaps (fingerBridgeFrames in a row): a hand that has really drifted off the pose doesn't keep it.
+            if (r.label === cand) { this.bridged = 0; this.realFrames++; }
+            // Only for 🤙 / 3️⃣ (they need the longest, decisive hold, so noise hurts them most) and only once the pose has
+            // really been seen for a few frames — bridging any transient label kept idle hands' accidental shapes alive.
+            const bridgeable = cand && this.map[cand] && this.map[cand].geometryOnly && this.realFrames >= 3;
+            if (c.fingerBridgeFrames > 0 && bridgeable && !r.label && r.geometry && this.bridged < c.fingerBridgeFrames && poseFits(cand, r.geometry)) {
+                const other = geometryPose(r.geometry);
+                const clsOther = f.gesture && f.gesture !== 'None' && f.gesture !== cand && this.map[f.gesture] && (f.score ?? 0) >= c.minScore;
+                if ((!other || other === cand) && !clsOther) {
+                    this.bridged++;
+                    return { ...r, label: cand, score: c.geometryScore, why: 'still holding (fingers loosely fit)' };
+                }
+            }
+            if (!r.label) this.bridged = Infinity;   // a gap that could not be bridged: no more bridging until the pose is seen again
+            return r;
+        }
+
+        frameLabelRaw(f) {
             const c = this.cfg;
             let cls = (f.gesture && f.gesture !== 'None' && this.map[f.gesture]) ? f.gesture : null;
             const held = cls && cls === this.candidate;
@@ -336,7 +385,7 @@
             if (!f.landmarks || f.landmarks.length < 21) {
                 return { label: cls, score: cls ? f.score : 0, why: 'classifier only' };
             }
-            const g = analyzeHand(f.landmarks);
+            const g = classifyFeatures(this.smoothFeatures(handFeatures(f.landmarks, f.aspect || 4 / 3), f.t));
             const geo = geometryPose(g);                         // clearly-resolved pose, or null
             if (cls) {
                 if (poseFits(cls, g)) return { label: cls, score: f.score, geometry: g, why: 'classifier + geometry agree' };
@@ -352,7 +401,10 @@
                 const deep = poseFits(geo, g, 'deep');
                 // 🤙 / 3️⃣ have no classifier label to back them, so the fingers must be DECISIVELY in place (a relaxed hand
                 // wanders through the merely-clear version of those shapes).
-                if (go && !deep) return { label: null, score: 0, geometry: g, why: 'shape not decisive enough' };
+                // …unless the classifier, even unsure, is naming the pose's usual look-alike (🤙 reads as 👍/🤟, 3️⃣ as ✌️/✋): that
+                // is weak evidence FOR the pose, so the merely-clear shape is enough.
+                const lookAlike = (LOOK_ALIKES[geo] || []).includes(f.gesture);
+                if (go && !deep && !lookAlike) return { label: null, score: 0, geometry: g, why: 'shape not decisive enough' };
                 // The classifier explicitly says "no gesture" more firmly than the fingers can argue: still let a DECISIVE
                 // shape through (a classifier that goes quiet in poor light would otherwise disable every gesture), but make
                 // it hold longer (fl.slow).
@@ -406,6 +458,30 @@
             this.lastClap = t;
             this.twoHist = [];
             return true;
+        }
+
+        /**
+         * Per-feature MEDIAN over the last few frames (featureWindowMs). The tracker's finger fit wobbles frame to frame and
+         * now and then throws one landmark somewhere silly; judging fingers on the median of ~5 frames ignores both, at the
+         * cost of ~2 frames of lag when the hand genuinely changes shape.
+         */
+        smoothFeatures(ft, t) {
+            const c = this.cfg;
+            const h = this.featHist;
+            h.push({ t, ft });
+            while (h.length && (t - h[0].t > c.featureWindowMs || h.length > c.featureFrames)) h.shift();
+            if (h.length < 3) return ft;
+            const med = (get) => {
+                const v = h.map((e) => get(e.ft)).filter((x) => x !== null && x !== undefined).sort((a, b) => a - b);
+                if (!v.length) return null;
+                const k = v.length >> 1;
+                return v.length % 2 ? v[k] : (v[k - 1] + v[k]) / 2;
+            };
+            return {
+                m: [0, 1, 2, 3].map((i) => med((x) => x.m[i])),
+                st: [0, 1, 2, 3].map((i) => med((x) => x.st[i])),
+                tm: med((x) => x.tm), te: med((x) => x.te), up: med((x) => x.up), te3: med((x) => x.te3),
+            };
         }
 
         /** The label that currently wins the vote window (strict majority), or null. */
@@ -513,7 +589,7 @@
                 let swipeAction = null;
                 if (Math.abs(dx) >= c.swipeMinDx && Math.abs(dy) <= c.swipeMaxDy) {
                     swipeAction = dx > 0 ? 'next' : 'prev';
-                } else if (Math.abs(dy) >= c.swipeMinDy && Math.abs(dx) <= c.swipeMaxDx && openHand(f.landmarks)) {
+                } else if (Math.abs(dy) >= c.swipeMinDy && Math.abs(dx) <= c.swipeMaxDx && openHand(f.landmarks, f.aspect || 4 / 3)) {
                     swipeAction = dy < 0 ? 'openPlayer' : 'closePlayer';   // image y grows downward
                 }
                 if (swipeAction && !this.smoothSweep(f.wrist, t)) {   // a jump / tracker re-lock, not a flick
@@ -573,6 +649,7 @@
             for (const [v, n] of counts) if (n * 2 > this.votes.length) winner = v;
 
             if (winner !== this.candidate) {
+                this.realFrames = winner && label === winner ? 1 : 0;
                 this.candidate = winner;
                 this.since = t;
                 this.conf = null;
