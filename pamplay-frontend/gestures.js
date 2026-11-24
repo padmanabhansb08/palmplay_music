@@ -806,6 +806,12 @@
     let rafId = null;
     let running = false;
     let lastVideoTime = -1;
+    let bg = null;              // background pump while the tab is hidden: { kind, reader?, track?, worker?, stop }
+    const BG_INTERVAL_MS = 66;  // ~15 fps in the background: plenty for gestures, half the CPU of the foreground
+    const STALL_AFTER_MS = 1000; // the on-screen loop counts as stopped after this long without a frame (long enough that a
+                                 // slow device whose frames take ~300 ms is never processed twice)
+    let lastLoopAt = 0;         // last time the requestAnimationFrame loop ran
+    let offscreen = false;      // true while the background pump is the one driving recognition
     let lastPrimary = null;     // wrist position of the hand that drives poses/swipes
     let ui = null;
     const interpreter = new Interpreter();
@@ -1048,6 +1054,7 @@
         .gesture-cam-guide { padding: 0 10px 10px; font-size: 12px; color: #ccc; display: grid; gap: 4px; }
         .gesture-cam-guide[hidden] { display: none; }
         .gesture-cam-guide span { display: inline-block; width: 20px; }
+        .gesture-cam-bgnote { margin-top: 4px; color: #8fe3c0; font-size: 11px; }
         .gesture-cam-label { cursor: pointer; }
         .gesture-cam-debug { display: none; margin-top: 6px; font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
             color: #8fe3c0; white-space: pre-line; word-break: break-word; }
@@ -1106,6 +1113,7 @@
                 <div><span>👏</span> Clap (two hands): play last song</div>
                 <div><span>🤏</span> Pinch thumb + index &amp; move: cursor</div>
                 <div><span>🤏</span> Quick pinch: click</div>
+                <div class="gesture-cam-bgnote">Keeps working when you switch tabs or minimise the browser — leave this tab open.</div>
                 <button type="button" class="gesture-cam-copy">Copy debug data</button>
             </div>`;
         document.body.appendChild(root);
@@ -1242,8 +1250,15 @@
         if (cursor.el) { cursor.el.classList.remove('click'); void cursor.el.offsetWidth; cursor.el.classList.add('click'); }
     }
 
+    // Actions that make sense when the app isn't on screen. Opening the queue / full-screen player or clicking with the
+    // air cursor on a page nobody can see would only cause surprises when you come back.
+    const BACKGROUND_OK = new Set(['play', 'pause', 'next', 'prev', 'volUp', 'volDown', 'mute', 'like', 'playLast']);
+
     function perform(action) {
+        const away = offscreen || document.hidden;
+        if (away && !BACKGROUND_OK.has(action)) return;
         if (action === 'click') { clickAtCursor(); return; }       // works without a song
+        if (away && action === 'like') chime();
         const P = window.PalmPlayer;
         if (!P) { console.warn('[gestures] PalmPlayer bridge not ready'); return; }
         const needsTrack = ['play', 'pause', 'next', 'prev', 'like', 'openPlayer'].includes(action);
@@ -1280,21 +1295,123 @@
     function loop() {
         if (!running) return;
         rafId = requestAnimationFrame(loop);
+        lastLoopAt = performance.now();
+        offscreen = false;
         const video = ui.video;
         if (video.readyState < 2 || video.currentTime === lastVideoTime) return;
         lastVideoTime = video.currentTime;
+        step(video, performance.now());
+    }
 
-        const now = performance.now();
+    let stats = { fg: 0, bg: 0 };   // frames processed in the foreground / background (debug + tests)
+
+    /** One camera frame (video element, or a canvas holding a background frame) → recognizer → engine → action. */
+    function step(source, now) {
         let result;
         try {
-            result = recognizer.recognizeForVideo(video, now);
+            result = recognizer.recognizeForVideo(source, now);
         } catch (e) {
             console.error('[gestures] recognition error', e);
-            return;
+            return null;
         }
-
+        stats[offscreen ? 'bg' : 'fg']++;
         const out = handleResult(result, now);
         if (out.action) perform(out.action);
+        return out;
+    }
+
+    // ── Background mode: keep listening while the tab is hidden / Chrome is minimised ─────────
+    // A hidden tab gets no requestAnimationFrame at all and its timers are throttled to ~1/s (later 1/min), so the
+    // loop above simply stops. (So can a tab that is merely covered or in a background pane without the page being
+    // told it is hidden — so we don't rely on visibilitychange: the pump runs all session and takes over whenever
+    // the on-screen loop hasn't run for STALL_AFTER_MS.) Two ways to keep frames coming, best first:
+    //  1. MediaStreamTrackProcessor (Chrome / Edge): the camera track itself hands us every frame as a stream —
+    //     no timers involved, so nothing gets throttled. We draw each frame into a canvas for the recognizer.
+    //  2. Elsewhere: a tiny Web Worker ticks at ~15 fps (worker timers are not throttled like the page's) and we read
+    //     the <video> element on each tick. Works as long as the browser keeps decoding the camera in the background.
+    const bgCanvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
+
+    const loopStalled = () => document.hidden || performance.now() - lastLoopAt > STALL_AFTER_MS;
+
+    async function startBackground() {
+        stopBackground();
+        if (!stream || !recognizer) return;
+        const camTrack = stream.getVideoTracks()[0];
+        if (!camTrack) return;
+        let lastT = 0;
+        if (typeof window.MediaStreamTrackProcessor === 'function') {
+            try {
+                const track = camTrack.clone();
+                const reader = new window.MediaStreamTrackProcessor({ track }).readable.getReader();
+                const me = bg = { kind: 'track', reader, track, stop() { try { reader.cancel(); } catch (e) {} try { track.stop(); } catch (e) {} } };
+                (async () => {
+                    while (bg === me && running) {
+                        let r;
+                        try { r = await reader.read(); } catch (e) { break; }
+                        if (r.done) break;
+                        const frame = r.value;
+                        try {
+                            const now = performance.now();
+                            if (now - lastT >= BG_INTERVAL_MS && loopStalled()) {
+                                lastT = now;
+                                if (!offscreen) { offscreen = true; hideCursor(); }
+                                const w = frame.displayWidth, h = frame.displayHeight;
+                                if (bgCanvas.width !== w) bgCanvas.width = w;
+                                if (bgCanvas.height !== h) bgCanvas.height = h;
+                                bgCanvas.getContext('2d').drawImage(frame, 0, 0, w, h);
+                                step(bgCanvas, now);
+                            }
+                        } finally {
+                            frame.close();          // always release camera frames, or the camera stalls
+                        }
+                    }
+                })();
+                return;
+            } catch (e) {
+                console.warn('[gestures] track processor unavailable, using worker ticks:', e && e.message);
+            }
+        }
+        // Fallback: worker ticks
+        try {
+            const src = 'let id=setInterval(()=>postMessage(0),' + BG_INTERVAL_MS + ');onmessage=()=>{clearInterval(id);close()}';
+            const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+            const worker = new Worker(url);
+            URL.revokeObjectURL(url);
+            const me = bg = { kind: 'worker', worker, stop() { try { worker.postMessage(0); worker.terminate(); } catch (e) {} } };
+            worker.onmessage = () => {
+                if (bg !== me || !running || !loopStalled()) return;
+                if (!offscreen) { offscreen = true; hideCursor(); }
+                const video = ui.video;
+                if (video.readyState < 2 || video.currentTime === lastVideoTime) return;
+                lastVideoTime = video.currentTime;
+                step(video, performance.now());
+            };
+        } catch (e) {
+            console.warn('[gestures] background gestures unavailable in this browser', e);
+        }
+    }
+
+    function stopBackground() {
+        if (bg) { const b = bg; bg = null; b.stop(); }
+    }
+
+    /** A soft two-note chime, for actions you can't otherwise hear (like ❤️) while the app isn't on screen. */
+    let chimeCtx = null;
+    function chime() {
+        try {
+            chimeCtx = chimeCtx || new (window.AudioContext || window.webkitAudioContext)();
+            if (chimeCtx.state === 'suspended') chimeCtx.resume();
+            const t0 = chimeCtx.currentTime;
+            [880, 1320].forEach((f, i) => {
+                const o = chimeCtx.createOscillator(), g = chimeCtx.createGain();
+                o.frequency.value = f; o.type = 'sine';
+                g.gain.setValueAtTime(0.0001, t0 + i * 0.09);
+                g.gain.exponentialRampToValueAtTime(0.12, t0 + i * 0.09 + 0.01);
+                g.gain.exponentialRampToValueAtTime(0.0001, t0 + i * 0.09 + 0.18);
+                o.connect(g).connect(chimeCtx.destination);
+                o.start(t0 + i * 0.09); o.stop(t0 + i * 0.09 + 0.2);
+            });
+        } catch (e) { /* no audio feedback, no problem */ }
     }
 
     // ── Debug: what the engine saw on each frame (HUD + copyable log) ───────────
@@ -1406,26 +1523,15 @@
         if (ui) ui.video.srcObject = null;
     }
 
-    // Release the camera while the tab is hidden; reacquire when visible.
-    async function onVisibility() {
+    // The tab was hidden (another tab, another app, Chrome minimised): KEEP the camera and switch to the background
+    // pump, so gestures control the music from anywhere. Back on screen: return to the normal per-frame loop.
+    function onVisibility() {
         if (!running) return;
-        if (document.hidden) {
+        if (document.hidden) { hideCursor(); return; }
+        if (performance.now() - lastLoopAt > STALL_AFTER_MS) {   // make sure the on-screen loop is running again
             cancelAnimationFrame(rafId);
-            closeCamera();
-            interpreter.reset();
-            setStatus('Paused (tab hidden)');
-        } else {
-            try {
-                setStatus('Resuming camera…');
-                await openCamera();
-                setStatus('');
-                lastVideoTime = -1;
-                loop();
-            } catch (e) {
-                stop();
-                toast(describeCameraError(e), 'fa-video-slash');
-                window.dispatchEvent(new Event('palmgestures:stopped'));
-            }
+            lastVideoTime = -1;
+            loop();
         }
     }
 
@@ -1476,6 +1582,7 @@
         interpreter.reset();
         lastVideoTime = -1;
         document.addEventListener('visibilitychange', onVisibility);
+        startBackground();      // idle while the on-screen loop runs; takes over when it stops (tab hidden, minimised…)
         loop();
         return { ok: true };
     }
@@ -1483,6 +1590,7 @@
     function stop() {
         running = false;
         cancelAnimationFrame(rafId);
+        stopBackground();
         document.removeEventListener('visibilitychange', onVisibility);
         closeCamera();
         interpreter.reset();
@@ -1496,5 +1604,6 @@
     window.PalmGestures = { start, stop, cancel, preload, isRunning: () => running, Interpreter, CONFIG, GESTURE_MAP,
         analyzeHand, geometryPose, poseFits, handDistance, handPair, selectHands,
         getDebugLog: () => debugLog.slice(), copyDebug, setDebug,
-        _handleResult: handleResult, _perform: perform, _cursor: cursor, _updateCursor: updateCursor, pinchMetrics, _interpreter: interpreter, _loadRecognizer: loadRecognizer };   // test hooks
+        _handleResult: handleResult, _perform: perform, _cursor: cursor, _updateCursor: updateCursor, pinchMetrics,
+        _bg: () => (bg ? bg.kind : null), _stats: () => ({ ...stats }), _step: step, _interpreter: interpreter, _loadRecognizer: loadRecognizer };   // test hooks
 })();
