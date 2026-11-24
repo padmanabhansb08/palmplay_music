@@ -114,6 +114,11 @@ function project(h, v, r, noise, zNoise) {
         pts[b] = base;
         fingerPts(base, an ? SEG[n].map((x) => x * an.seg[k]) : SEG[n], clamp(h.cur[k], 0, 1)).forEach((p, i) => { pts[b + 1 + i] = p; });
     });
+    if (h.pinchGap !== undefined) {                       // thumb tip brought to the index tip (gap in hand sizes)
+        const it = pts[8], tm = pts[2], g = h.pinchGap;
+        pts[4] = [it[0] - g * 0.7, it[1] + g * 0.5, it[2] + g * 0.5];
+        pts[3] = [(tm[0] + pts[4][0]) / 2 - 0.1, (tm[1] + pts[4][1]) / 2, (tm[2] + pts[4][2]) / 2 + 0.05];
+    }
     return pts.map(([x, y, z]) => {
         if (v.mirror) x = -x;
         const q = rot([x, y, z], v.yaw, v.pitch, v.roll);
@@ -202,6 +207,17 @@ function addWithdrawal(r, tr, kind) {
 }
 
 // the glue between a recognizer result and the Interpreter, mirroring handleResult()
+/** Like runFrames, but also sums the cursor movement and counts pinch presses. */
+function runCursor(frames, aspect = ASPECT) {
+    const it = new G.Interpreter(); const acts = []; let sx = 0, sy = 0, downs = 0;
+    for (const f of frames) {
+        const out = it.update({ t: f.t, gesture: f.gesture, score: f.score, wrist: f.wrist, landmarks: f.landmarks, others: [], close: [], aspect });
+        if (out.action) acts.push({ a: out.action, t: f.t, phase: f._phase, via: out.via });
+        if (out.cursor) { sx += out.cursor.dx; sy += out.cursor.dy; if (out.cursor.phase === 'down') downs++; if (f._phase === 'tap') f._tapCursor = true; }
+    }
+    return { acts, sx, sy, downs };
+}
+
 function runFrames(frames, aspect = ASPECT) {
     const it = new G.Interpreter(); const acts = []; let last = null;
     for (const f of frames) {
@@ -411,6 +427,79 @@ function runClaps0(fps) {
     return res;
 }
 
+// ── scenario catalogue: 🤏 AIR CURSOR ─────────────────────────────────────────
+function pinchHand(r, gap) {
+    const open = r() < 0.5;                               // "OK sign" (others up) or a tight pinch (others curled)
+    const o = (a, b) => lerp(a, b, r());
+    return { cur: [o(0.25, 0.55), ...[0, 1, 2].map(() => (open ? o(0, 0.3) : o(0.6, 1)))], thumb: 0.6, abd: (r() - 0.5) * 20, pinchGap: gap };
+}
+/** rest → pinch → drag (or not) → release; returns frames + the true drag direction in the USER's view. */
+function pinchTrial(r, sc) {
+    const view = makeView(r, 0, sc.maxRot ?? 30, { scale: 0.12 + 0.1 * r() });
+    const rest = relaxedHand(r), ph = pinchHand(r, r() * 0.08);
+    const frames = []; let t = 0; const nz = sc.noise ?? 0.006, zn = sc.zNoise ?? 0.03;
+    const push = (h, cx, cy, phase) => { frames.push(frame(t, project(h, { ...view, cx, cy, yaw: view.yaw + gauss(r), pitch: view.pitch + gauss(r) }, r, nz, zn), { gesture: 'None', score: 0.7 }, { _phase: phase })); t += DT; };
+    const cx0 = 0.5 + (r() - 0.5) * 0.2, cy0 = 0.55 + (r() - 0.5) * 0.1;
+    for (let k = 0; k < 400 / DT; k++) push(rest, cx0, cy0, 'rest');
+    const ang = r() * 2 * Math.PI, travel = sc.travel ?? (0.1 + r() * 0.12);
+    // user's direction (ux right, uy down) → raw camera x is mirrored
+    // travel is physical (frame widths); raw y is a fraction of the HEIGHT, so it moves ASPECT times more
+    const ux = Math.cos(ang), uy = Math.sin(ang), rdx = -ux * travel, rdy = uy * travel * ASPECT;
+    const drag = sc.tapOnly ? 0 : 1;
+    if (sc.armFirst || !sc.tapOnly) {
+        for (let k = 0; k < 200 / DT; k++) push(ph, cx0, cy0, 'press');
+        const dur = 450 + r() * 450;
+        for (let tt = 0; tt < dur; tt += DT) { const e = clamp(tt / dur, 0, 1); const s2 = e * e * (3 - 2 * e); push(ph, cx0 + rdx * s2, cy0 + rdy * s2, 'drag'); }
+        for (let k = 0; k < 150 / DT; k++) push(ph, cx0 + rdx, cy0 + rdy, 'drag');
+        for (let k = 0; k < 500 / DT; k++) push(rest, cx0 + rdx, cy0 + rdy, 'after');
+    }
+    if (sc.tapOnly) {
+        const bx = sc.armFirst ? cx0 + rdx : cx0, by = sc.armFirst ? cy0 + rdy : cy0;
+        const tap = 120 + r() * 180;
+        for (let tt = 0; tt < tap; tt += DT) push(ph, bx + gauss(r) * 0.001, by + gauss(r) * 0.001, 'tap');
+        for (let k = 0; k < 700 / DT; k++) push(rest, bx, by, 'after');
+    }
+    return { frames, ux: ux * drag, uy: uy * drag, travel };
+}
+function runPinch(name, sc, gate) {
+    ASPECT = sc.aspect || 4 / 3;
+    return withFps(sc.fps, () => {
+        const res = { name, trials: 0, ok: 0, wrong: 0, miss: 0, perPose: {}, lat: [], spurious: 0 };
+        for (let i = 0; i < N * 2; i++) {
+            const r = rng(5003 * (i + 1) + name.length * 7);
+            const tr = pinchTrial(r, sc);
+            const out = runCursor(tr.frames);
+            res.trials++;
+            if (sc.tapOnly) {
+                const clicks = out.acts.filter((a) => a.a === 'click');
+                const other = out.acts.filter((a) => a.a !== 'click');
+                const want = sc.armFirst ? 1 : 0;      // an unarmed first tap only SHOWS the cursor
+                if (other.length || clicks.length > want) res.wrong++; else if (clicks.length === want) res.ok++; else res.miss++;
+            } else {
+                const mag = Math.hypot(out.sx, out.sy);
+                // cursor direction should match the hand's direction as the USER sees it
+                const cos = mag > 1e-6 ? (out.sx * tr.ux + out.sy * tr.uy) / mag : 0;
+                if (out.acts.length) res.wrong++;
+                else if (out.downs >= 1 && cos > Math.cos(25 * Math.PI / 180) && mag > 0.6 * tr.travel && mag < 1.4 * tr.travel) res.ok++;
+                else res.miss++;
+            }
+        }
+        res.okPct = 100 * res.ok / res.trials; res.wrongPct = 100 * res.wrong / res.trials; res.spuriousPct = 0;
+        res.gate = gate; res.pass = res.okPct >= gate.ok && res.wrongPct <= gate.wrong;
+        ASPECT = 4 / 3;
+        return res;
+    });
+}
+const PINCH = [
+    ['🤏 pinch & drag → cursor follows',       {},                                         { ok: 98, wrong: 1 }],
+    ['🤏 pinch & drag, 16:9 + noise + 60°',    { aspect: 16 / 9, noise: 0.015, zNoise: 0.08, maxRot: 60 }, { ok: 98, wrong: 1 }],
+    ['🤏 pinch & drag @ 15 fps',               { fps: 15 },                                { ok: 98, wrong: 1 }],
+    ['🤏 quick pinch after cursor shown → 1 click', { tapOnly: true, armFirst: true },     { ok: 96, wrong: 1 }],
+    ['🤏 first quick pinch only shows cursor (0 clicks)', { tapOnly: true },               { ok: 98, wrong: 1 }],
+    ['🤏 quick pinch click, noisy 16:9 @ 15 fps', { tapOnly: true, armFirst: true, aspect: 16 / 9, noise: 0.018, zNoise: 0.1, fps: 15, maxRot: 50 }, { ok: 93, wrong: 1 }],
+    ['🤏 pinch & drag NIGHTMARE (8 fps, 75°, very noisy)', { fps: 8, maxRot: 75, noise: 0.025, zNoise: 0.14, aspect: 16 / 9 }, { ok: 95, wrong: 2 }],
+];
+
 // ── scenario catalogue: NEGATIVES — nothing may fire (the harsh part) ────────
 /** Each generator returns frames of ~20–40 s equivalent of aimless human behaviour; every action = a false positive. */
 // a natural resting hand: every finger loosely, similarly bent (never a decisive pose)
@@ -420,6 +509,10 @@ const IDLE_ACC = { idleWrong: 0.25 };
 function mkFrames(seconds, fn) { const frames = []; for (let t = 0, i = 0; t < seconds * 1000; t += DT, i++) frames.push(fn(t, i)); return frames; }
 
 const NEGATIVES = {
+    'thumb resting near the index, almost pinching (fidgeting)': (r) => {
+        const view = makeView(r, 0, 35); const s2 = { x: 0.5, y: 0.55 };
+        return mkFrames(30, (t, i) => { walk(r, s2, 0.004); const h = pinchHand(r, 0.3 + 0.25 * Math.abs(Math.sin(t / 900 + i * 0.01))); return frame(t, project(h, { ...view, cx: s2.x, cy: s2.y }, r, 0.01, 0.05), classifyIdle(r, IDLE_ACC)); });
+    },
     'hand resting in frame (relaxed, random shape)': (r) => {
         const base = randomHand(r), view = makeView(r, 0, 40); let h = base;
         return mkFrames(30, (t, i) => { if (i % 45 === 0) h = lerpHand(base, randomHand(r), 0.25); return frame(t, project(h, { ...view, yaw: view.yaw + gauss(r) * 3, pitch: view.pitch + gauss(r) * 3 }, r, 0.01, 0.05), classifyIdle(r, IDLE_ACC)); });
@@ -566,6 +659,7 @@ const p90 = (a) => { if (!a.length) return NaN; const s = a.slice().sort((x, y) 
 function main() {
     const t0 = Date.now();
     const results = RECALL.map(([name, sc, gate]) => runRecall(name, sc, gate));
+    results.push(...PINCH.map(([n, sc, g]) => runPinch(n, sc, g)));
     results.push(runTransitions(), runSwipes(), runClaps(), runSwipes(15), runClaps(15), runSwipes(30, 'snap back'), runSwipes(30, 'slow return'));
 
     console.log(`\nPalmPlay gesture eval  —  ${path.relative(process.cwd(), SRC)}  —  ${N} trials per pose per scenario\n`);

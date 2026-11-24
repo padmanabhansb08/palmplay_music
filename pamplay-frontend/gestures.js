@@ -77,6 +77,20 @@
                                 //    (a tracker re-locking onto a different hand / a hand "teleporting" is not a flick)
         noneOverride: true,     // let a decisive shape beat a confident "None" from the classifier (see frameLabel)
         noneOverrideHoldMs: 700,// a decisive shape the classifier called "no gesture" must be held this long to fire anyway
+        // 🤏 Air cursor: touch thumb tip to index tip and move the hand = move the on-screen cursor (like dragging on a
+        // trackpad); a quick pinch-and-release = click where the cursor is.
+        pinchEnabled: true,
+        pinchEnter: 0.22,       // thumb tip ↔ index tip, in hand sizes: closer than this = touching…
+        pinchExit: 0.36,        // …and they must separate past this to let go (hysteresis: no flicker at the boundary)
+        pinchFrames: 2,         // frames in a row needed to start / end a pinch
+        pinchIndexMinStraight: 0.66, // the index must not be curled into the palm (a fist's thumb rests on the index too)
+        tapMaxMs: 380,          // pinch released within this long…
+        tapMaxMove: 0.025,      // …having moved less than this (frame widths) = a click
+        cursorArmMs: 6000,      // a tap only clicks if the cursor has been on screen within this long — the first pinch
+                                //    just shows it, so a stray pinch can't click something you can't see
+        pinchAfterMs: 500,      // poses can't start right after letting go (the hand opening up is not a gesture)
+        cursorMinCutoff: 1.2,   // One-Euro smoothing of the cursor: steady when slow…
+        cursorBeta: 8,          // …responsive when fast
         featureFrames: 5,       // finger shape = median of this many recent frames…
         featureWindowMs: 220,   // …no older than this (at low frame rates fewer frames are used)
         twoHandsExtraHoldMs: 150, // poses need this much longer to fire while two hands are in view
@@ -306,6 +320,20 @@
         return { pi, primary, others, close };
     }
 
+    /**
+     * 🤏 How close are the thumb and index tips (hand sizes, aspect-corrected; depth half-weighted so tips that only
+     * overlap on screen but are far apart in depth don't count)? Also the index's straightness (null without depth) and
+     * the palm point the cursor follows (wrist + index & pinky knuckles: it doesn't move when the fingers squeeze).
+     */
+    function pinchMetrics(raw, aspect = 4 / 3) {
+        const lm = raw.map((q) => ({ x: q.x * aspect, y: q.y, z: typeof q.z === 'number' ? q.z * aspect : q.z }));
+        const hs = Math.max(1e-6, dist2d(lm[LM.WRIST], lm[LM.MIDDLE_MCP]));
+        const a = lm[LM.THUMB_TIP], b = lm[LM.INDEX_TIP];
+        const d = Math.hypot(a.x - b.x, a.y - b.y, 0.5 * ((a.z || 0) - (b.z || 0))) / hs;
+        return { d, index: straightness(lm, 0),
+            palm: { x: (raw[0].x + raw[5].x + raw[17].x) / 3, y: (raw[0].y + raw[5].y + raw[17].y) / 3 } };
+    }
+
     // ── Pure state machine: frames in, actions out. No DOM, easy to test. ──────
     class Interpreter {
         constructor(cfg = CONFIG, map = GESTURE_MAP) {
@@ -314,6 +342,8 @@
             this.lastFire = -Infinity;   // last discrete pose action
             this.lastSwipe = -Infinity;  // swipes have their own cooldown
             this.lastClap = -Infinity;
+            this.pinchEndedAt = -Infinity;
+            this.cursorShownAt = -Infinity;
             this.reset();
         }
 
@@ -332,6 +362,10 @@
             this.twoHist = [];          // recent two-hand distances [{t, d}] for clap detection
             this.secondHist = [];       // was a (filtered) second hand present? last 5 frames — phantom detections flicker
             this.pendingSwipe = null;   // a flick waiting to confirm the hand stayed in frame
+            this.pinch = null;          // active pinch {t0, last, moved, armed}
+            this.pinchOn = 0;           // consecutive frames that looked like a pinch / a release
+            this.pinchHist = [];        // recent pinch distances (median of 3)
+            this.cf = null;             // cursor One-Euro filter state
             this.realFrames = 0;        // frames that genuinely showed the current candidate
             this.bridged = 0;           // consecutive frames the current hold was kept alive by finger hysteresis
             this.featHist = [];         // recent finger features [{t, ft}] for median smoothing
@@ -484,6 +518,73 @@
             };
         }
 
+        /**
+         * 🤏 Pinch → cursor. Returns an output while the pinch owns the hand (press, move, release / click), else null.
+         * cursor.dx/dy are in frame WIDTHS (isotropic), already flipped so +dx = the user's right.
+         */
+        pinchUpdate(f, t, twoHands) {
+            const c = this.cfg;
+            if (!c.pinchEnabled || !f.landmarks || f.landmarks.length < 21) return null;
+            const pm = pinchMetrics(f.landmarks, f.aspect || 4 / 3);
+            this.pinchHist.push(pm.d);
+            if (this.pinchHist.length > 3) this.pinchHist.shift();
+            const d = this.pinchHist.slice().sort((a, b) => a - b)[this.pinchHist.length >> 1];
+            const base = { candidate: null, progress: 0, moving: false, twoHands };
+            const p = this.pinch;
+            // frames needed to confirm a press / release: pinchFrames at normal frame rates, but one frame is already
+            // ~70 ms at 15 fps, so slow cameras need fewer (a quick tap is only 2-4 frames long there)
+            const gap = this.pinchLastT === undefined ? 33 : t - this.pinchLastT;
+            this.pinchLastT = t;
+            const needFrames = gap >= 55 ? 1 : c.pinchFrames;
+
+            if (!p) {
+                const looks = d < c.pinchEnter && (pm.index === null || pm.index > c.pinchIndexMinStraight)
+                    && !twoHands && this.candidate !== 'Closed_Fist';
+                this.pinchOn = looks ? this.pinchOn + 1 : 0;
+                if (this.pinchOn < needFrames) return null;
+                // start: drop any half-held pose / swipe
+                this.pinchOn = 0;
+                this.cf = null;
+                this.pinch = { t0: t, last: this.filterPoint(pm.palm, t), moved: 0, armed: t - this.cursorShownAt < c.cursorArmMs };
+                this.candidate = null; this.firedFor = null; this.votes = []; this.slows = [];
+                this.track = []; this.anchor = null; this.stillSince = null; this.pendingSwipe = null;
+                return { ...base, action: null, via: 'pinch', cursor: { phase: 'down', dx: 0, dy: 0 } };
+            }
+
+            this.pinchOn = d > c.pinchExit ? this.pinchOn + 1 : 0;
+            if (this.pinchOn >= needFrames || twoHands) {
+                const tap = t - p.t0 <= c.tapMaxMs && p.moved <= c.tapMaxMove;
+                this.pinch = null; this.pinchOn = 0; this.pinchEndedAt = t;
+                this.track = []; this.anchor = null; this.stillSince = null; this.pendingSwipe = null;
+                this.votes = []; this.slows = []; this.candidate = null;
+                this.cursorShownAt = t;
+                return { ...base, action: tap && p.armed ? 'click' : null, via: 'pinch', cursor: { phase: 'up', dx: 0, dy: 0 } };
+            }
+            const q = this.filterPoint(pm.palm, t);
+            // un-mirror x; express dy in frame WIDTHS too (raw y is a fraction of the height) so the cursor moves the same
+            // amount for the same hand travel in every direction, on any camera aspect
+            const dx = -(q.x - p.last.x), dy = (q.y - p.last.y) / (f.aspect || 4 / 3);
+            p.last = q;
+            p.moved += Math.hypot(dx, dy);
+            // holding or dragging puts the cursor on screen, which arms the NEXT quick pinch as a click
+            if (t - p.t0 > c.tapMaxMs || p.moved > c.tapMaxMove) this.cursorShownAt = t;
+            return { ...base, action: null, via: 'pinch', cursor: { phase: 'move', dx, dy } };
+        }
+
+        /** One-Euro filter for the cursor point: kills tracker jitter when the hand is slow, adds no lag when it is fast. */
+        filterPoint(pt, t) {
+            const c = this.cfg, s = this.cf;
+            if (!s || t - s.t > 250) { this.cf = { t, x: pt.x, y: pt.y, vx: 0, vy: 0 }; return { x: pt.x, y: pt.y }; }
+            const dt = Math.max(1e-3, (t - s.t) / 1000);
+            const alpha = (fc) => { const r = 2 * Math.PI * fc * dt; return r / (r + 1); };
+            const ad = alpha(1.0);
+            s.vx += ad * ((pt.x - s.x) / dt - s.vx);
+            s.vy += ad * ((pt.y - s.y) / dt - s.vy);
+            const a = alpha(c.cursorMinCutoff + c.cursorBeta * Math.hypot(s.vx, s.vy));
+            s.x += a * (pt.x - s.x); s.y += a * (pt.y - s.y); s.t = t;
+            return { x: s.x, y: s.y };
+        }
+
         /** The label that currently wins the vote window (strict majority), or null. */
         majorityLabel() {
             const counts = new Map();
@@ -549,6 +650,10 @@
                 return { action: null, candidate: null, progress: 0, moving: false };
             }
             this.lastSeen = t;
+
+            // 🤏 air cursor: while pinching, the hand drives the cursor and nothing else
+            const po = this.pinchUpdate(f, t, twoHands);
+            if (po) return po;
 
             // --- motion tracking --------------------------------------------
             this.track.push({ x: f.wrist.x, y: f.wrist.y, t });
@@ -661,7 +766,7 @@
             // A moving hand is probably mid-swipe / repositioning, not a deliberate pose.
             // With two hands up, only the open palm is held back (it's what a clap starts from);
             // every other pose from the main hand still works.
-            if (moving || (twoHands && this.candidate === 'Open_Palm')) this.since = t;
+            if (moving || (twoHands && this.candidate === 'Open_Palm') || t - this.pinchEndedAt < c.pinchAfterMs) this.since = t;
 
             // Smoothed confidence → confident poses fire sooner.
             const s = label === this.candidate ? (fl.score ?? 0) : 0;
@@ -949,19 +1054,36 @@
         .gesture-cam.debug .gesture-cam-debug { display: block; }
         .gesture-cam-copy { margin-top: 6px; background: rgba(255,255,255,.1); color: #fff; border: 1px solid rgba(255,255,255,.2);
             border-radius: 8px; padding: 6px 8px; font-size: 11px; cursor: pointer; }
+        /* outer element = position only (transform: translate); inner <i> = the visuals, so pressing can scale the ring
+           without also scaling the position */
+        .palm-cursor { position: fixed; left: 0; top: 0; width: 0; height: 0; pointer-events: none; z-index: 2147483647;
+            opacity: 0; transition: opacity .25s; will-change: transform; }
+        .palm-cursor i { position: absolute; left: -15px; top: -15px; width: 30px; height: 30px; box-sizing: border-box; border-radius: 50%;
+            border: 3px solid #1ed760; background: rgba(30,215,96,.18); box-shadow: 0 0 0 2px rgba(0,0,0,.45), 0 0 18px rgba(30,215,96,.5);
+            transition: transform .1s, background .1s; }
+        .palm-cursor i::after { content: ''; position: absolute; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px 0 0 -3px;
+            border-radius: 50%; background: #1ed760; }
+        .palm-cursor.show { opacity: 1; }
+        .palm-cursor.down i { background: rgba(30,215,96,.55); transform: scale(.78); }
+        .palm-cursor.click i { animation: palm-cursor-click .35s ease-out; }
+        @keyframes palm-cursor-click { 0% { box-shadow: 0 0 0 0 rgba(30,215,96,.9); } 100% { box-shadow: 0 0 0 26px rgba(30,215,96,0); } }
+        .palm-hover { outline: 3px solid #1ed760 !important; outline-offset: 2px; }
         @media (max-width: 768px) {
             .gesture-cam { width: 140px; right: 8px; bottom: calc(var(--player-height, 90px) + 76px); }
             .gesture-cam-guide { font-size: 11px; }
         }`;
 
+    function ensureStyles() {
+        if (document.getElementById('palm-gesture-styles')) return;
+        const style = document.createElement('style');
+        style.id = 'palm-gesture-styles';
+        style.textContent = STYLES;
+        document.head.appendChild(style);
+    }
+
     function buildUI() {
         if (ui) return ui;
-        if (!document.getElementById('palm-gesture-styles')) {
-            const style = document.createElement('style');
-            style.id = 'palm-gesture-styles';
-            style.textContent = STYLES;
-            document.head.appendChild(style);
-        }
+        ensureStyles();
         const root = document.createElement('div');
         root.className = 'gesture-cam';
         root.innerHTML = `
@@ -982,6 +1104,8 @@
                 <div><span>⬆️</span> Swipe open hand up: full player</div>
                 <div><span>⬇️</span> Swipe open hand down: close</div>
                 <div><span>👏</span> Clap (two hands): play last song</div>
+                <div><span>🤏</span> Pinch thumb + index &amp; move: cursor</div>
+                <div><span>🤏</span> Quick pinch: click</div>
                 <button type="button" class="gesture-cam-copy">Copy debug data</button>
             </div>`;
         document.body.appendChild(root);
@@ -1043,7 +1167,83 @@
         });
     }
 
+    // ── 🤏 Air cursor ────────────────────────────────────────────────────────
+    // Relative, like a trackpad: while pinched, hand movement moves the cursor; let go, reposition the hand, pinch
+    // again to keep going. Faster hand movement moves the cursor further (pointer acceleration).
+    const cursor = { el: null, x: -1, y: -1, hover: null, hideTimer: null };
+    const CURSOR_GAIN = 2.4;        // screen widths per frame width of hand travel, before acceleration
+    const CURSOR_HIDE_MS = 6000;    // fade out after this long without a pinch (matches CONFIG.cursorArmMs)
+    const CLICKABLE = 'button, a[href], [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"], [role="slider"], input, select, textarea, label, summary, [onclick], [tabindex]:not([tabindex="-1"])';
+
+    function cursorEl() {
+        if (!cursor.el) {
+            ensureStyles();
+            cursor.el = document.createElement('div');
+            cursor.el.className = 'palm-cursor';
+            cursor.el.appendChild(document.createElement('i'));
+            cursor.el.setAttribute('aria-hidden', 'true');
+            document.body.appendChild(cursor.el);
+        }
+        if (cursor.x < 0) { cursor.x = window.innerWidth / 2; cursor.y = window.innerHeight / 2; }
+        return cursor.el;
+    }
+
+    /** The interactive thing under the cursor (the cursor itself and the camera window are ignored). */
+    function targetAt(x, y) {
+        const hits = document.elementsFromPoint ? document.elementsFromPoint(x, y) : [document.elementFromPoint(x, y)];
+        const el = hits.find((e) => e && !e.closest('.palm-cursor') && !(ui && ui.root.contains(e)));
+        return el ? { el, clickable: el.closest(CLICKABLE) || el } : null;
+    }
+
+    function setHover(node) {
+        if (cursor.hover === node) return;
+        if (cursor.hover) cursor.hover.classList.remove('palm-hover');
+        cursor.hover = node;
+        if (node && node !== document.body && node !== document.documentElement) node.classList.add('palm-hover');
+    }
+
+    function updateCursor(c) {
+        const el = cursorEl();
+        clearTimeout(cursor.hideTimer);
+        el.classList.add('show');
+        el.classList.toggle('down', c.phase === 'down' || c.phase === 'move');
+        if (c.phase === 'move') {
+            const step = Math.hypot(c.dx, c.dy);
+            const accel = 1 + Math.min(2, step / 0.012);          // slow = precise, fast = far
+            const g = CURSOR_GAIN * accel;
+            cursor.x = Math.max(0, Math.min(window.innerWidth - 1, cursor.x + c.dx * g * window.innerWidth));
+            cursor.y = Math.max(0, Math.min(window.innerHeight - 1, cursor.y + c.dy * g * window.innerWidth));
+        }
+        el.style.transform = `translate(${cursor.x}px, ${cursor.y}px)`;
+        const hit = targetAt(cursor.x, cursor.y);
+        setHover(hit && hit.clickable.matches && hit.clickable.matches(CLICKABLE) ? hit.clickable : null);
+        cursor.hideTimer = setTimeout(hideCursor, CURSOR_HIDE_MS);
+    }
+
+    function hideCursor() {
+        clearTimeout(cursor.hideTimer);
+        if (cursor.el) cursor.el.classList.remove('show', 'down');
+        setHover(null);
+    }
+
+    /** A real click at the cursor: pointer/mouse down+up then click, on the deepest element (delegated handlers work). */
+    function clickAtCursor() {
+        const hit = targetAt(cursor.x, cursor.y);
+        if (!hit) return;
+        const { el, clickable } = hit;
+        const o = { bubbles: true, cancelable: true, composed: true, view: window, clientX: cursor.x, clientY: cursor.y, button: 0 };
+        const P = window.PointerEvent || window.MouseEvent;
+        el.dispatchEvent(new P('pointerdown', { ...o, pointerType: 'mouse', isPrimary: true }));
+        el.dispatchEvent(new MouseEvent('mousedown', o));
+        if (clickable && typeof clickable.focus === 'function') clickable.focus({ preventScroll: true });
+        el.dispatchEvent(new P('pointerup', { ...o, pointerType: 'mouse', isPrimary: true }));
+        el.dispatchEvent(new MouseEvent('mouseup', o));
+        el.dispatchEvent(new MouseEvent('click', o));
+        if (cursor.el) { cursor.el.classList.remove('click'); void cursor.el.offsetWidth; cursor.el.classList.add('click'); }
+    }
+
     function perform(action) {
+        if (action === 'click') { clickAtCursor(); return; }       // works without a song
         const P = window.PalmPlayer;
         if (!P) { console.warn('[gestures] PalmPlayer bridge not ready'); return; }
         const needsTrack = ['play', 'pause', 'next', 'prev', 'like', 'openPlayer'].includes(action);
@@ -1149,8 +1349,10 @@
             aspect,
         });
 
+        if (out.cursor) updateCursor(out.cursor);
         const def = out.candidate && GESTURE_MAP[out.candidate];
         ui.label.textContent = out.via === 'clap' ? '👏 Clap!'
+            : out.via === 'pinch' ? (out.action === 'click' ? '🤏 Click' : out.cursor.phase === 'up' ? '🤏 Released' : '🤏 Cursor')
             : out.twoHands ? '🙌 Two hands — clap to play'
             : landmarks
                 ? (def ? `${def.emoji} ${def.label}` : (out.moving ? 'Moving…' : 'Hand detected'))
@@ -1284,6 +1486,7 @@
         document.removeEventListener('visibilitychange', onVisibility);
         closeCamera();
         interpreter.reset();
+        hideCursor();
         if (ui) {
             ui.root.classList.remove('visible', 'firing');
             ui.ctx.clearRect(0, 0, ui.canvas.width, ui.canvas.height);
@@ -1293,5 +1496,5 @@
     window.PalmGestures = { start, stop, cancel, preload, isRunning: () => running, Interpreter, CONFIG, GESTURE_MAP,
         analyzeHand, geometryPose, poseFits, handDistance, handPair, selectHands,
         getDebugLog: () => debugLog.slice(), copyDebug, setDebug,
-        _handleResult: handleResult, _perform: perform, _interpreter: interpreter, _loadRecognizer: loadRecognizer };   // test hooks
+        _handleResult: handleResult, _perform: perform, _cursor: cursor, _updateCursor: updateCursor, pinchMetrics, _interpreter: interpreter, _loadRecognizer: loadRecognizer };   // test hooks
 })();
