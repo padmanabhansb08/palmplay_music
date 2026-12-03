@@ -1,0 +1,4 @@
+# Offline analysis worker only (not installed in the web container).
+-r requirements.txt
+librosa==0.10.2.post1
+onnxruntime==1.20.1

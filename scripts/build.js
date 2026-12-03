@@ -16,6 +16,7 @@ console.log('Copying index.html and pamplay-frontend to dist...');
 fs.cpSync(path.join(rootDir, 'index.html'), path.join(distDir, 'index.html'));
 // Branded 404 page (Vercel serves /404.html for unknown URLs instead of a bare "404" text)
 fs.cpSync(path.join(rootDir, '404.html'), path.join(distDir, '404.html'));
+fs.cpSync(path.join(rootDir, 'manus-routes.json'), path.join(distDir, 'manus-routes.json'));
 fs.cpSync(srcDir, path.join(distDir, 'pamplay-frontend'), { recursive: true });
 
 // Production pages are served at /app (no trailing slash). Without a static
@@ -40,8 +41,11 @@ for (const file of fs.readdirSync(pagesDir).filter((f) => f.endsWith('.html'))) 
 
 console.log('Minifying JS...');
 try {
-    const jsTarget = path.join(distDir, 'pamplay-frontend', 'app.js');
-    execSync(`npx terser "${jsTarget}" -o "${jsTarget}" -c -m`, { stdio: 'inherit' });
+    for (const file of ['app.js', 'gestures.js']) {
+        const jsTarget = path.join(distDir, 'pamplay-frontend', file);
+        execSync(`npx terser "${jsTarget}" -o "${jsTarget}" -c -m`, { stdio: 'inherit' });
+        console.log(`  ${file} minified.`);
+    }
     console.log('JS minified successfully.');
 } catch (e) {
     console.error('Failed to minify JS:', e.message);

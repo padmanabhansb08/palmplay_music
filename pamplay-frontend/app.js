@@ -128,10 +128,16 @@ masterGain.connect(audioCtx.destination);
 const audio = new Audio();
 audio.id = 'palmplay-audio';
 audio.crossOrigin = 'anonymous';
+audio.preload = 'auto';
+audio.setAttribute('aria-hidden', 'true');
+audio.tabIndex = -1;
+audio.style.display = 'none';
+document.body.appendChild(audio);
 const currentSource = { node: null, gain: null, audio: audio };
 
 const fadeAudio = new Audio();
 fadeAudio.crossOrigin = 'anonymous';
+fadeAudio.preload = 'none';
 const fadeSource = { node: null, gain: null, audio: fadeAudio };
 
 const CROSSFADE_DURATION = 2.5; // seconds
@@ -180,7 +186,9 @@ function showToast(message, icon = 'fa-info-circle') {
 
     const toast = document.createElement('div');
     toast.className = 'toast';
-    toast.innerHTML = `<i class="fas ${icon}"></i> ${message}`;
+    const iconEl = document.createElement('i');
+    iconEl.className = `fas ${icon}`;
+    toast.append(iconEl, ` ${message}`);
     container.appendChild(toast);
 
     // Total wait time (visible time + fade time)
@@ -871,51 +879,146 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
-    // ─── In-place navigation between Home and Explore (the song keeps playing) ───────
-    // Home and Explore used to be two separate pages, so every switch reloaded the whole
-    // app: the audio stopped, then "resume" had to start it again — which browsers often
-    // refuse to do without a click. They now share one document and switch in place.
-    const SPA_TITLES = { home: 'PalmPlay - Personalized Player', explore: 'PalmPlay - Explore' };
+    // ─── Persistent-layout navigation ──────────────────────────────────────────
+    // Home and Explore render in this document. Account and premium pages retain
+    // their existing standalone HTML/CSS inside a same-origin frame, while this
+    // document (and its single audio engine) stays mounted underneath.
+    const SPA_TITLES = {
+        home: 'PalmPlay - Personalized Player',
+        explore: 'PalmPlay - Explore',
+        login: 'PalmPlay - Login',
+        signup: 'PalmPlay - Sign Up',
+        premium: 'PalmPlay Premium - Upgrade Your Sound'
+    };
+    const ROUTE_FRAME_KEYS = new Set(['login', 'signup', 'premium']);
     const normPath = (p) => (p || '/').replace(/\/+$/, '') || '/';
+    let routeFrameShell = null;
+    let routeFrame = null;
+    let activeEmbeddedRouteKey = null;
 
-    /** @param {'home'|'explore'} key  @param {{history?: 'push'|'replace'|'none'}} opts @returns {boolean} handled in place? */
+    function routeKeyForPath(pathname) {
+        const path = normPath(pathname);
+        const routes = ppRoutes();
+        for (const [key, url] of Object.entries(routes.pages)) {
+            if (normPath(new URL(url, window.location.origin).pathname) === path) return key;
+        }
+        if (path === '/' || path === '/index.html' || path.endsWith('/home.html')) return 'home';
+        if (path.endsWith('/explore.html')) return 'explore';
+        if (path.endsWith('/login.html')) return 'login';
+        if (path.endsWith('/signup.html')) return 'signup';
+        if (path.endsWith('/premium.html')) return 'premium';
+        return 'home';
+    }
+
+    function syncRouteFrameBounds() {
+        if (!routeFrameShell) return;
+        const playerBar = document.getElementById('player-bar');
+        const rect = playerBar?.getBoundingClientRect();
+        const hidden = !playerBar || getComputedStyle(playerBar).display === 'none' || rect.bottom <= 0;
+        const overlap = hidden ? 0 : Math.max(0, window.innerHeight - rect.top);
+        routeFrameShell.style.setProperty('--pp-player-overlap', `${overlap}px`);
+    }
+
+    function ensureRouteFrame() {
+        if (routeFrameShell) return;
+        routeFrameShell = document.createElement('div');
+        routeFrameShell.className = 'pp-route-frame-shell';
+        routeFrameShell.hidden = true;
+        routeFrame = document.createElement('iframe');
+        routeFrame.className = 'pp-route-frame';
+        routeFrame.title = 'PalmPlay account and plan page';
+        routeFrame.setAttribute('loading', 'eager');
+        routeFrame.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+        routeFrame.addEventListener('load', () => {
+            try {
+                if (routeFrame.contentWindow.location.href === 'about:blank') return;
+                const loadedKey = routeKeyForPath(routeFrame.contentWindow.location.pathname);
+                if (loadedKey && loadedKey !== activeEmbeddedRouteKey) {
+                    // Auth scripts may redirect with window.location; mirror that
+                    // route in the parent history instead of replacing the player.
+                    spaGo(loadedKey, { history: 'push' });
+                }
+            } catch (e) {
+                console.warn('PalmPlay route frame could not be inspected', e);
+            }
+        });
+        routeFrameShell.appendChild(routeFrame);
+        document.body.appendChild(routeFrameShell);
+        window.addEventListener('resize', syncRouteFrameBounds, { passive: true });
+    }
+
+    function showRouteFrame(key) {
+        ensureRouteFrame();
+        activeEmbeddedRouteKey = key;
+        routeFrameShell.hidden = false;
+        document.body.classList.add('route-frame-active');
+        const target = ppRoutes().page(key);
+        let currentPath = '';
+        try { currentPath = routeFrame.contentWindow.location.pathname; } catch (e) {}
+        if (normPath(currentPath) !== normPath(new URL(target, window.location.origin).pathname)) {
+            // The parent SPA owns route history. Replacing the iframe document
+            // avoids adding a second joint-session-history entry per transition.
+            try {
+                routeFrame.contentWindow.location.replace(target);
+            } catch (e) {
+                routeFrame.src = target;
+            }
+        }
+        syncRouteFrameBounds();
+    }
+
+    function hideRouteFrame() {
+        activeEmbeddedRouteKey = null;
+        if (routeFrameShell) routeFrameShell.hidden = true;
+        document.body.classList.remove('route-frame-active');
+    }
+
+    /** @param {keyof typeof SPA_TITLES} key @param {{history?: 'push'|'replace'|'none'}} opts */
     function spaGo(key, opts = {}) {
-        if (key !== 'home' && key !== 'explore') return false;
+        if (!ppRoutes().pages[key]) return false;
         const mode = opts.history || 'push';
         const routes = ppRoutes();
         const targetPath = new URL(routes.page(key), window.location.origin).pathname;
         const sameUrl = normPath(window.location.pathname) === normPath(targetPath);
-        const alreadyThere = sameUrl && state.currentView === key;
+        const wasEmbedded = !!activeEmbeddedRouteKey;
+        const alreadyThere = sameUrl && !wasEmbedded && state.currentView === key;
 
         if (mode !== 'none' && !sameUrl) {
             try {
                 history[mode === 'replace' ? 'replaceState' : 'pushState']({ ppView: key }, '', routes.page(key));
             } catch (e) {
-                return false;      // can't change the URL here → let the caller fall back to a normal page load
+                return false;
             }
         }
         if (mode === 'push') window.PalmPlayNav.push(key);
 
-        document.title = SPA_TITLES[key];
+        document.title = SPA_TITLES[key] || SPA_TITLES.home;
         document.querySelector('link[rel="canonical"]')?.setAttribute('href', `${window.location.origin}${routes.page(key)}`);
-        document.body.classList.toggle('view-explore', key === 'explore');
         document.querySelectorAll('.nav-item[data-pp-route]').forEach((a) => {
             a.classList.toggle('active', a.getAttribute('data-pp-route') === key);
         });
 
+        if (ROUTE_FRAME_KEYS.has(key)) {
+            document.body.classList.remove('view-explore');
+            showRouteFrame(key);
+            return true;
+        }
+
+        hideRouteFrame();
+        document.body.classList.toggle('view-explore', key === 'explore');
         if (alreadyThere) {
             if (mode !== 'none') document.querySelector('.main-view')?.scrollTo?.({ top: 0 });
             return true;
         }
-        window.PalmPlayNav.go(key, true);   // (the URL now matches `key`, so this renders the view)
+        window.PalmPlayNav.go(key, true);
         window.PalmPlayUX?.activateBottomNav?.(key);
         document.querySelector('.main-view')?.scrollTo?.({ top: 0 });
         return true;
     }
 
-    window.PalmPlaySPA = { go: spaGo, current: () => (ppRoutes().isExplorePage() ? 'explore' : 'home') };
+    window.PalmPlaySPA = { go: spaGo, current: () => routeKeyForPath(window.location.pathname) };
 
-    // Browser Back / Forward between the two views (entries created by spaGo's pushState).
+    // Browser Back / Forward updates the visible route without unloading audio.
     window.addEventListener('popstate', () => {
         spaGo(window.PalmPlaySPA.current(), { history: 'none' });
     });
@@ -1581,6 +1684,11 @@ document.addEventListener('DOMContentLoaded', () => {
         // Audio Events
         audio.ontimeupdate = () => {
             if (audio.duration) {
+                if (audio.currentTime > playbackWatchdogPosition + 0.05) {
+                    playbackWatchdogPosition = audio.currentTime;
+                    playbackWatchdogProgressAt = Date.now();
+                    stallRecoveryAttempts = 0;
+                }
                 state.progress = (audio.currentTime / audio.duration) * 100;
                 progressFill.style.width = `${state.progress}%`;
                 timeCurrent.textContent = formatTime(audio.currentTime);
@@ -1596,12 +1704,35 @@ document.addEventListener('DOMContentLoaded', () => {
 
         audio.onplay = () => {
             state.isPlaying = true;
-            state.isBuffering = false;
+            startPlaybackWatchdog();
             updatePlayerUI();
+        };
+
+        audio.onplaying = () => {
+            state.isPlaying = true;
+            state.isBuffering = false;
+            activePlaybackLoaded = true;
+            playbackWatchdogProgressAt = Date.now();
+            playbackWatchdogPosition = audio.currentTime;
+            updatePlayerUI();
+        };
+
+        audio.onwaiting = audio.onstalled = () => {
+            if (!audio.src || audio.error) return;
+            state.isBuffering = true;
+            updatePlayerUI();
+        };
+
+        audio.oncanplay = () => {
+            if (!audio.paused && !audio.error) {
+                state.isBuffering = false;
+                updatePlayerUI();
+            }
         };
 
         audio.onpause = () => {
             state.isPlaying = false;
+            stopPlaybackWatchdog();
             updatePlayerUI();
         };
 
@@ -1612,22 +1743,27 @@ document.addEventListener('DOMContentLoaded', () => {
         };
 
         audio.onerror = () => {
+            if (!audio.src || !audio.error) return;
             state.isBuffering = false;
             state.isPlaying = false;
+            stopPlaybackWatchdog();
             updatePlayerUI();
-            
-            if (state.currentPlaylistIndex !== -1) {
+
+            if (activePlaybackLoaded && state.currentPlaylistIndex !== -1) {
                 const track = playlists[state.currentPlaylistIndex]?.tracks?.[state.currentTrackIndex];
                 if (track) {
-                    onPlaybackFailed(track, state.currentPlaylistIndex, state.currentTrackIndex, true, playRequestToken);
+                    onPlaybackFailed(track, state.currentPlaylistIndex, state.currentTrackIndex, activePlayAutoNext, playRequestToken);
                 }
             }
         };
 
         audio.onended = () => {
+            if (!audio.ended) return; // Ignore a queued ended event from a replaced source.
+            window.PalmPlayEvents?.trackEnded?.(audio.currentTime);
+            stopPlaybackWatchdog();
             if (state.repeatMode === 2) { // Repeat One
                 audio.currentTime = 0;
-                audio.play();
+                Promise.resolve(audio.play()).catch((e) => console.warn('Repeat playback failed', e));
             } else if (state.repeatMode === 1) { // Repeat All
                 playNext(true);
             } else { // Repeat Off
@@ -1841,8 +1977,104 @@ document.addEventListener('DOMContentLoaded', () => {
     const RECENT_SEARCHES_MAX = 15;
     const PERSONAL_FEEDBACK_KEY = 'palmplay_personal_feedback_v1';
     const QUEUE_STATE_KEY = 'palmplay_queue_state_v1';
+    const playbackRequestGate = window.PalmPlayCore.createRequestGate();
     let playRequestToken = 0;
     let autoSkipAttempts = 0;
+    let activePlayAutoNext = false;
+    let activePlaybackLoaded = false;
+    let playbackWatchdogTimer = null;
+    let playbackWatchdogPosition = 0;
+    let playbackWatchdogProgressAt = 0;
+    let stallRecoveryAttempts = 0;
+    let stallRecoveryInFlight = false;
+    const handledPlaybackFailures = new Set();
+
+    function stopPlaybackWatchdog() {
+        if (playbackWatchdogTimer) clearInterval(playbackWatchdogTimer);
+        playbackWatchdogTimer = null;
+    }
+
+    function startPlaybackWatchdog() {
+        stopPlaybackWatchdog();
+        playbackWatchdogPosition = audio.currentTime || 0;
+        playbackWatchdogProgressAt = Date.now();
+        stallRecoveryAttempts = 0;
+        playbackWatchdogTimer = setInterval(() => {
+            if (audio.paused || !audio.src) {
+                stopPlaybackWatchdog();
+                return;
+            }
+            if (audio.currentTime > playbackWatchdogPosition + 0.1) {
+                playbackWatchdogPosition = audio.currentTime;
+                playbackWatchdogProgressAt = Date.now();
+                stallRecoveryAttempts = 0;
+                return;
+            }
+            if (Date.now() - playbackWatchdogProgressAt < 10000 || stallRecoveryInFlight) return;
+            recoverStalledPlayback();
+        }, 3000);
+    }
+
+    function recoverStalledPlayback() {
+        if (stallRecoveryInFlight) return;
+        const plIndex = state.currentPlaylistIndex;
+        const tIndex = state.currentTrackIndex;
+        const track = playlists[plIndex]?.tracks?.[tIndex];
+        const token = playRequestToken;
+        if (!track) {
+            stopPlaybackWatchdog();
+            return;
+        }
+        if (stallRecoveryAttempts > 0) {
+            stopPlaybackWatchdog();
+            onPlaybackFailed(track, plIndex, tIndex, true, token);
+            return;
+        }
+
+        stallRecoveryAttempts += 1;
+        stallRecoveryInFlight = true;
+        state.isBuffering = true;
+        updatePlayerUI();
+        const source = audio.currentSrc || audio.src;
+        const resumeAt = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+        let restored = false;
+        const resume = () => {
+            if (restored) return;
+            restored = true;
+            if (token !== playRequestToken) {
+                stallRecoveryInFlight = false;
+                return;
+            }
+            try {
+                if (resumeAt > 0 && Number.isFinite(audio.duration) && audio.duration > resumeAt) {
+                    audio.currentTime = resumeAt;
+                }
+                Promise.resolve(audio.play()).catch((e) => console.warn('Stall recovery play failed', e)).finally(() => {
+                    stallRecoveryInFlight = false;
+                    playbackWatchdogProgressAt = Date.now();
+                });
+            } catch (e) {
+                stallRecoveryInFlight = false;
+                console.warn('Stall recovery failed', e);
+            }
+        };
+
+        audio.pause();
+        audio.src = source;
+        audio.load();
+        audio.addEventListener('loadedmetadata', resume, { once: true });
+        setTimeout(() => {
+            if (token !== playRequestToken) {
+                stallRecoveryInFlight = false;
+                return;
+            }
+            if (audio.readyState >= HTMLMediaElement.HAVE_METADATA) resume();
+            else if (stallRecoveryInFlight) {
+                stallRecoveryInFlight = false;
+                onPlaybackFailed(track, plIndex, tIndex, true, token);
+            }
+        }, 4000);
+    }
 
     function getQueuePlaylistKey(plIndex) {
         const pl = playlists[plIndex];
@@ -1896,22 +2128,9 @@ document.addEventListener('DOMContentLoaded', () => {
             saveQueueState();
             return;
         }
-        const valid = [];
-        const seen = new Set();
         const source = Array.isArray(customIndices) ? customIndices : buildDefaultQueueIndices(plIndex, currentIndex);
-        source.forEach((idx) => {
-            const n = Number(idx);
-            if (!Number.isInteger(n)) return;
-            if (n < 0 || n >= pl.tracks.length) return;
-            if (seen.has(n)) return;
-            seen.add(n);
-            valid.push(n);
-        });
-        if (!valid.length || valid[0] !== currentIndex) {
-            valid.unshift(currentIndex);
-        }
         state.queuePlaylistKey = key;
-        state.queueIndices = valid;
+        state.queueIndices = window.PalmPlayCore.normalizeQueueIndices(source, currentIndex, pl.tracks.length, explicit);
         state.queueExplicit = !!explicit;
         saveQueueState();
     }
@@ -2423,10 +2642,17 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function resolveTrackStreamSafe(track, forceRefresh = false, timeoutMs = 7000) {
-        return Promise.race([
-            resolveTrackStream(track, forceRefresh),
-            new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs))
-        ]);
+        let timeoutId;
+        try {
+            return await Promise.race([
+                resolveTrackStream(track, forceRefresh),
+                new Promise((resolve) => {
+                    timeoutId = setTimeout(() => resolve(null), timeoutMs);
+                })
+            ]);
+        } finally {
+            clearTimeout(timeoutId);
+        }
     }
 
     function beginPlaybackAttempt() {
@@ -2441,12 +2667,18 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function onPlaybackFailed(track, plIndex, tIndex, autoNext = false, requestToken = null) {
-        const isCurrent = requestToken == null || requestToken === playRequestToken;
-        if (!isCurrent) return;
+        if (requestToken != null) {
+            if (!playbackRequestGate.isCurrent(requestToken) || handledPlaybackFailures.has(requestToken)) return;
+            handledPlaybackFailures.add(requestToken);
+            if (handledPlaybackFailures.size > 32) {
+                handledPlaybackFailures.delete(handledPlaybackFailures.values().next().value);
+            }
+        }
         markTrackUnplayable(plIndex, tIndex);
         showToast(`Can't play "${track.name}" — try another track`, 'fa-exclamation-triangle');
         state.isBuffering = false;
         state.isPlaying = false;
+        stopPlaybackWatchdog();
         updatePlayerUI();
 
         if (!autoNext) return;
@@ -2459,7 +2691,9 @@ document.addEventListener('DOMContentLoaded', () => {
             autoSkipAttempts = 0;
             return;
         }
-        setTimeout(() => playNext(true), 150);
+        setTimeout(() => {
+            if (requestToken == null || playbackRequestGate.isCurrent(requestToken)) playNext(true);
+        }, 150);
     }
 
     function prefetchUpcomingTrack(plIndex, tIndex) {
@@ -2470,12 +2704,20 @@ document.addEventListener('DOMContentLoaded', () => {
         const nextIdx = Number.isInteger(queuedNext) ? queuedNext : (tIndex + 1) % pl.tracks.length;
         if (nextIdx === tIndex) return;
         const next = pl.tracks[nextIdx];
-        if (!next || next.audioBlob || next.url || next._unplayable) return;
+        if (!next || next._unplayable) return;
+        const knownUrl = next.url || prefetchStreamCache.get(next.id);
+        if (!knownUrl && next.audioBlob) return;
 
-        resolveTrackStream(next, false)
+        (knownUrl ? Promise.resolve(knownUrl) : resolveTrackStream(next, false))
             .then((url) => {
                 if (url) {
                     pl.tracks[nextIdx].url = url;
+                    if (fadeAudio.src !== url) {
+                        fadeAudio.pause();
+                        fadeAudio.preload = 'auto';
+                        fadeAudio.src = url;
+                        fadeAudio.load();
+                    }
                 }
             })
             .catch((e) => {
@@ -2540,10 +2782,12 @@ document.addEventListener('DOMContentLoaded', () => {
         } else if (q) {
             const decoded = decodeURIComponent(q);
             if (!ppRoutes().isExplorePage()) {
-                const redirectUrl = new URL(ppRoutes().page('explore'), window.location.origin);
-                redirectUrl.searchParams.set('q', decoded);
-                window.location.href = redirectUrl.toString();
-                return;
+                if (!spaGo('explore')) {
+                    const redirectUrl = new URL(ppRoutes().page('explore'), window.location.origin);
+                    redirectUrl.searchParams.set('q', decoded);
+                    window.location.href = redirectUrl.toString();
+                    return;
+                }
             }
             window.PalmPlayNav?.go('explore');
             const input = document.querySelector('.premium-search-input');
@@ -2558,9 +2802,24 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function isAudioReadyToPlay() {
-        if (!audio.src || audio.error) return false;
-        if (!audio.paused) return true;
-        return audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+        return !!audio.src && !audio.error && !audio.paused &&
+            audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+    }
+
+    async function playWithTimeout(media, timeoutMs = 4000) {
+        const playPromise = media.play();
+        if (!playPromise || typeof playPromise.then !== 'function') return true;
+        let timeoutId;
+        try {
+            return await Promise.race([
+                playPromise.then(() => true),
+                new Promise((resolve) => {
+                    timeoutId = setTimeout(() => resolve(false), timeoutMs);
+                })
+            ]);
+        } finally {
+            clearTimeout(timeoutId);
+        }
     }
 
     function waitForPlaybackReady(timeoutMs = 4000) {
@@ -2580,6 +2839,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 audio.removeEventListener('loadedmetadata', onReady);
                 audio.removeEventListener('canplaythrough', onReady);
                 audio.removeEventListener('error', onError);
+                audio.removeEventListener('abort', onError);
+                audio.removeEventListener('emptied', onError);
                 resolve(isAudioReadyToPlay());
             };
             const onReady = () => finish();
@@ -2591,6 +2852,8 @@ document.addEventListener('DOMContentLoaded', () => {
             audio.addEventListener('loadedmetadata', onReady, { once: true });
             audio.addEventListener('canplaythrough', onReady, { once: true });
             audio.addEventListener('error', onError, { once: true });
+            audio.addEventListener('abort', onError, { once: true });
+            audio.addEventListener('emptied', onError, { once: true });
         });
     }
 
@@ -4381,8 +4644,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 <div class="card-image" style="background-image: url(${track.art})">
                     <div class="play-btn-overlay"><i class="fas fa-play"></i></div>
                 </div>
-                <div class="card-title">${track.name}</div>
-                <div class="card-desc">${track.artist}</div>
+                <div class="card-title">${escapeHtml(track.name)}</div>
+                <div class="card-desc">${escapeHtml(track.artist)}</div>
             `;
             card.onclick = () => playTrack(track.plIdx, track.tIdx);
             attachCardActions(card, track, track.plIdx, track.tIdx);
@@ -4550,7 +4813,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 <div class="playlist-art-large" style="background-image: url(${pl.tracks[0]?.art})"></div>
                 <div class="playlist-info-header">
                     <span class="pl-type">Private Playlist</span>
-                    <h1 class="pl-title-large">${pl.name}</h1>
+                    <h1 class="pl-title-large">${escapeHtml(pl.name)}</h1>
                     <div class="pl-meta">
                         <img src="https://ui-avatars.com/api/?name=User&background=FF0000&color=fff" style="width:24px; border-radius:50%">
                         <strong>User</strong> <span>• ${durationText}</span>
@@ -4637,8 +4900,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 <td style="display:flex; align-items:center;">
                     <img src="${track.art}" class="row-art" loading="lazy">
                     <div>
-                        <div class="track-name-bold">${track.name}</div>
-                        <div class="track-artist-small">${track.artist}</div>
+                        <div class="track-name-bold">${escapeHtml(track.name)}</div>
+                        <div class="track-artist-small">${escapeHtml(track.artist)}</div>
                     </div>
                 </td>
                 <td style="color:var(--text-subdued); font-size:14px;">${albumName}</td>
@@ -4655,8 +4918,14 @@ document.addEventListener('DOMContentLoaded', () => {
     async function playTrack(plIndex, tIndex, opts = {}) {
         const autoNext = !!opts.autoNext;
         const fromQueue = !!opts.fromQueue;
-        const token = ++playRequestToken;
-        const isStale = () => token !== playRequestToken;
+        const token = playbackRequestGate.next();
+        playRequestToken = token;
+        activePlayAutoNext = autoNext;
+        activePlaybackLoaded = false;
+        const isStale = () => !playbackRequestGate.isCurrent(token);
+        stopPlaybackWatchdog();
+        stallRecoveryInFlight = false;
+        window.PalmPlayEvents?.beforeSwitch?.(audio.currentTime);
 
         state.currentPlaylistIndex = plIndex;
         state.currentTrackIndex = tIndex;
@@ -4670,9 +4939,6 @@ document.addEventListener('DOMContentLoaded', () => {
         if (audioCtx && audioCtx.state === 'suspended') {
             audioCtx.resume().catch(() => {});
         }
-        audio.src = 'data:audio/mp3;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU5LjE2LjEwMAAAAAAAAAAAAAAA//OEAAAAAAAAAAAAAAAAAAAAAAAASW5mbwAAAA8AAAAEAAABIAD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+AAAAAExhdmYAAAAAAAAAAAAAAAAAAAAAACQAAAAAAAAAASBvyAAAAAAA//OEAEAAAAAAwAAAAAA//OEAEAAAAAAwAAAAAA//OEAEAAAAAAwAAAAAA';
-        const unlockPromise = audio.play();
-        if (unlockPromise !== undefined) unlockPromise.catch(() => {});
 
         ensureQueueForCurrentTrack(plIndex, tIndex, {
             forceReset: !autoNext && !fromQueue,
@@ -4682,6 +4948,7 @@ document.addEventListener('DOMContentLoaded', () => {
             let track = playlists[plIndex]?.tracks?.[tIndex];
             if (!track) {
                 state.isBuffering = false;
+                state.isPlaying = false;
                 updatePlayerUI();
                 return;
             }
@@ -4697,6 +4964,9 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             if (isStale()) return;
             if (!url) {
+                audio.pause();
+                audio.removeAttribute('src');
+                audio.load();
                 onPlaybackFailed(track, plIndex, tIndex, autoNext, token);
                 return;
             }
@@ -4731,8 +5001,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             let playStarted = false;
             try {
-                await audio.play();
-                playStarted = true;
+                playStarted = await playWithTimeout(audio, 4000);
             } catch (e) {
                 console.warn('Play blocked:', e);
             }
@@ -4742,6 +5011,12 @@ document.addEventListener('DOMContentLoaded', () => {
             state.isBuffering = false;
             state.isPlaying = playStarted && !audio.paused;
             updatePlayerUI();
+            if (playStarted) {
+                window.PalmPlayEvents?.trackStarted?.(track, {
+                    playlist: String(playlists[plIndex]?.id ?? '').slice(0, 48),
+                    auto_next: autoNext
+                });
+            }
 
             let ok = isAudioReadyToPlay();
             if (!ok) {
@@ -4763,8 +5038,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     state.isBuffering = true;
                     updatePlayerUI();
                     try {
-                        await audio.play();
-                        playStarted = true;
+                        playStarted = await playWithTimeout(audio, 4000);
                     } catch (e2) {
                         console.warn('Retry play failed:', e2);
                     }
@@ -4772,7 +5046,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     state.isBuffering = false;
                     state.isPlaying = playStarted && !audio.paused;
                     updatePlayerUI();
-                    ok = playStarted || isAudioReadyToPlay();
+                    ok = isAudioReadyToPlay();
                 }
             }
 
@@ -4791,8 +5065,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
             autoSkipAttempts = 0;
             state.isBuffering = false;
-            state.isPlaying = true;
+            state.isPlaying = !audio.paused && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
             updatePlayerUI();
+            if (!state.isPlaying) {
+                showToast('Tap play to start this track', 'fa-play');
+                return;
+            }
+            startPlaybackWatchdog();
             updateMediaSession(track);
             document.body.classList.add('player-expanded');
             window.dispatchEvent(new CustomEvent('palmplay:trackchange', { detail: { plIndex, tIndex } }));
@@ -4809,6 +5088,14 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         } catch (err) {
             console.error('playTrack failed', err);
+            if (err?.name === 'AbortError') {
+                if (!isStale()) {
+                    state.isBuffering = false;
+                    state.isPlaying = !audio.paused;
+                    updatePlayerUI();
+                }
+                return;
+            }
             if (!isStale()) {
                 state.isBuffering = false;
                 state.isPlaying = false;
@@ -4844,8 +5131,12 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             
             try {
-                await audio.play();
-                state.isPlaying = true;
+                const started = await playWithTimeout(audio, 4000);
+                state.isPlaying = started || !audio.paused;
+                if (!state.isPlaying) {
+                    audio.pause();
+                    showToast('Playback is still loading. Tap play to try again.', 'fa-play');
+                }
             } catch (e) {
                 console.warn('Resume play failed:', e);
                 
@@ -5736,6 +6027,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 console.error('Failed to delete liked song from DB:', e);
             }
             likedSongs.splice(existingIndex, 1);
+            window.PalmPlayEvents?.unliked?.(track);
             
             const likedPlIdx = playlists.findIndex(p => p.id === 'liked_songs_playback');
             if (likedPlIdx !== -1 && state.currentPlaylistIndex === likedPlIdx) {
@@ -5786,6 +6078,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
             }
             state.isLiked = true;
+            window.PalmPlayEvents?.liked?.(track);
             showToast('Added to Liked Songs', 'fa-heart');
             const last = likedSongs[likedSongs.length - 1];
             if (last) window.PalmPlaySync?.pushLike?.(last).catch((e) => console.warn('Cloud like', e));
@@ -5904,8 +6197,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 <td style="display:flex; align-items:center;">
                     <img src="${artSrc}" class="row-art" loading="lazy">
                     <div>
-                        <div class="track-name-bold">${liked.trackName}</div>
-                        <div class="track-artist-small">${liked.artist}</div>
+                        <div class="track-name-bold">${escapeHtml(liked.trackName)}</div>
+                        <div class="track-artist-small">${escapeHtml(liked.artist)}</div>
                     </div>
                 </td>
                 <td style="color:var(--text-subdued); font-size:14px;">${albumName}</td>
@@ -6187,4 +6480,3 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 });
-
