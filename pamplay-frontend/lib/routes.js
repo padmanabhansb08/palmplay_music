@@ -1,6 +1,7 @@
 /**
- * PalmPlay SPA Router — intercepts nav clicks and saves playback state
- * so the audio resumes seamlessly after page navigation.
+ * PalmPlay route helper. When the persistent app shell is present, internal
+ * destinations are handed to it so the page-scoped audio engine stays mounted.
+ * Standalone auth pages retain a normal same-origin navigation fallback.
  */
 (function () {
     const PLAYBACK_KEY = 'pp_playback_state';
@@ -15,15 +16,40 @@
 
     const base = detectBase();
     const useCleanUrls = base === '/app';
-
     const pages = {
-        home:    useCleanUrls ? '/app'                 : `${base}/home.html`,
-        explore: useCleanUrls ? '/app/explore'         : `${base}/explore.html`,
-        login:   useCleanUrls ? '/app/login'           : `${base}/login.html`,
-        signup:  useCleanUrls ? '/app/signup'          : `${base}/signup.html`,
-        premium: useCleanUrls ? '/app/premium'         : `${base}/premium.html`,
+        home: useCleanUrls ? '/app' : `${base}/home.html`,
+        explore: useCleanUrls ? '/app/explore' : `${base}/explore.html`,
+        login: useCleanUrls ? '/app/login' : `${base}/login.html`,
+        signup: useCleanUrls ? '/app/signup' : `${base}/signup.html`,
+        premium: useCleanUrls ? '/app/premium' : `${base}/premium.html`,
     };
 
+    const normalizePath = (path) => (path || '/').replace(/\/+$/, '') || '/';
+
+    function routeKeyForUrl(rawUrl, anchor) {
+        const explicit = anchor?.getAttribute('data-pp-route');
+        if (explicit && pages[explicit]) return explicit;
+        const raw = String(rawUrl || '').trim();
+        if (!raw || raw.startsWith('#')) return '';
+        let target;
+        try {
+            target = new URL(raw, window.location.href);
+        } catch {
+            return '';
+        }
+        if (target.origin !== window.location.origin) return '';
+        const targetPath = normalizePath(target.pathname);
+        for (const [key, path] of Object.entries(pages)) {
+            if (normalizePath(new URL(path, window.location.origin).pathname) === targetPath) return key;
+        }
+        if (targetPath === '/' || targetPath === '/index.html') return 'home';
+        if (targetPath.endsWith('/home.html')) return 'home';
+        if (targetPath.endsWith('/explore.html')) return 'explore';
+        if (targetPath.endsWith('/login.html')) return 'login';
+        if (targetPath.endsWith('/signup.html')) return 'signup';
+        if (targetPath.endsWith('/premium.html')) return 'premium';
+        return '';
+    }
 
     function isExplorePage() {
         const p = window.location.pathname;
@@ -35,21 +61,17 @@
         return p.endsWith('home.html') || p === '/app' || p === '/app/';
     }
 
-    /** Save current playback state to sessionStorage before leaving the page */
+    /** Save state for a true document unload; route changes normally stay in-page. */
     function savePlaybackState() {
         try {
-            // Grab the audio element (created by app.js at module level)
-            const audioEl = document.querySelector('audio') ||
-                            document.getElementById('palmplay-audio');
+            const audioEl = document.getElementById('palmplay-audio') || document.querySelector('audio');
             const trackName = document.querySelector('.track-name')?.textContent || '';
             const artistName = document.querySelector('.artist-name')?.textContent || '';
             const albumArtBg = document.querySelector('.album-art')?.style.backgroundImage || '';
-
             if (!audioEl || !audioEl.src || trackName === 'Select a song' || !trackName) return;
-
             const payload = {
                 src: audioEl.src,
-                currentTime: audioEl.currentTime,
+                currentTime: Number.isFinite(audioEl.currentTime) ? audioEl.currentTime : 0,
                 paused: audioEl.paused,
                 volume: audioEl.volume,
                 trackName,
@@ -59,14 +81,22 @@
             };
             sessionStorage.setItem(PLAYBACK_KEY, JSON.stringify(payload));
         } catch (e) {
-            // sessionStorage not available — silent fail
+            // Storage can be unavailable in private browsing; navigation still works.
         }
     }
 
-    /** Home/Explore can switch in place (no reload) when the app is loaded — the song keeps playing. */
     function goInPlace(pageKey) {
-        return (pageKey === 'home' || pageKey === 'explore') &&
-            !!(window.PalmPlaySPA && window.PalmPlaySPA.go(pageKey));
+        if (!pages[pageKey]) return false;
+        // Embedded auth/premium pages can also hand their navigation back to the
+        // parent app shell; same-origin checks are enforced by the browser.
+        try {
+            if (window.parent !== window && window.parent.PalmPlaySPA?.go) {
+                return !!window.parent.PalmPlaySPA.go(pageKey);
+            }
+        } catch (e) {
+            // A cross-origin parent is not a supported app shell.
+        }
+        return !!(window.PalmPlaySPA && window.PalmPlaySPA.go(pageKey));
     }
 
     function go(pageKey) {
@@ -87,38 +117,27 @@
         });
     }
 
-    // Intercept all internal anchor clicks to save state first
+    // Intercept any known same-origin app destination, not only Home/Explore.
     document.addEventListener('click', function (e) {
         const anchor = e.target.closest('a[href]');
-        if (!anchor) return;
-        const href = anchor.getAttribute('href') || '';
-        // Only intercept internal page links (not #hash, not external)
-        const isInternal =
-            href.includes('home.html') ||
-            href.includes('explore.html') ||
-            (href.startsWith('/app') && !href.includes('login') &&
-             !href.includes('signup') && !href.includes('premium'));
-        if (isInternal) {
-            // Home ↔ Explore: switch in place (no page load) so the audio never stops.
-            const routeKey = anchor.getAttribute('data-pp-route') || '';
-            const key = routeKey === 'home' || routeKey === 'explore' ? routeKey
-                : href.includes('explore') ? 'explore'
-                : (href.includes('home.html') || /^\/app\/?$/.test(href.split('?')[0])) ? 'home' : '';
-            if (key && !anchor.target && !e.ctrlKey && !e.metaKey && !e.shiftKey && goInPlace(key)) {
-                e.preventDefault();
-                e.stopImmediatePropagation();
-                return;
-            }
+        if (!anchor || anchor.target || anchor.hasAttribute('download') || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+        const key = routeKeyForUrl(anchor.getAttribute('href') || anchor.href, anchor);
+        if (!key) return;
+
+        if (goInPlace(key)) {
             e.preventDefault();
-            savePlaybackState();
-            document.body.classList.add('page-leaving');
-            setTimeout(() => {
-                window.location.href = anchor.href || href;
-            }, 150);
+            e.stopImmediatePropagation();
+            return;
         }
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        savePlaybackState();
+        document.body.classList.add('page-leaving');
+        setTimeout(() => {
+            window.location.href = pages[key];
+        }, 150);
     }, true);
 
-    // Also save on beforeunload as a safety net
     window.addEventListener('beforeunload', savePlaybackState);
 
     window.PalmPlayRoutes = {
@@ -131,6 +150,7 @@
         applyLinkRoutes,
         savePlaybackState,
         PLAYBACK_KEY,
+        routeKeyForUrl,
     };
 
     if (document.readyState === 'loading') {

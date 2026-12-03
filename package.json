@@ -6,10 +6,17 @@
     "build": "node scripts/generate-config.js && node scripts/build.js",
     "prestart": "node scripts/generate-config.js",
     "start": "npx http-server -p 8000 -c-1",
+    "test": "node --test tests/*.test.cjs",
+    "test:e2e": "playwright test --config=playwright.config.cjs",
     "eval:gestures": "node scripts/eval-gestures.js",
     "eval:gestures:quick": "node scripts/eval-gestures.js --quick"
   },
   "dependencies": {
     "puppeteer": "^25.3.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "clean-css-cli": "5.6.3",
+    "terser": "5.51.4"
   }
 }

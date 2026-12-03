@@ -9,3 +9,8 @@ pamplay-frontend/supabase-config.js
 .vercel
 dist/
 scripts/eval-gestures.last.json
+test-results/
+.venv/
+__pycache__/
+.pytest_cache/
+server/*.db
